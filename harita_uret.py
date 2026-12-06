@@ -16,16 +16,16 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
-import matplotlib.patheffects as pe
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
 
 eccodes.codes_grib_multi_support_on()
 
 # --- AYARLAR ---
-ADIMLAR = list(range(6, 193, 6))  # 6h - 192h (6 saatlik adımlar, 32 harita)
+ADIMLAR = list(range(6, 121, 6))  # İlk deneme için 6h - 120h (bitince 193 yapabilirsin)
 CIKTI_KOK = "site"
 AWS_KOK = "https://noaa-gfs-bdp-pds.s3.amazonaws.com"
+DPI_AYAR = 95
 
 AYLAR = {
     1: "Oca", 2: "Şub", 3: "Mar", 4: "Nis", 5: "May", 6: "Haz",
@@ -49,8 +49,8 @@ TR_SEHIRLER = [
 # Küresel GFS 0.25° koordinatları (-90..90, -180..179.75)
 GLOBAL_LATS = np.linspace(-90.0, 90.0, 721, dtype=np.float32)
 GLOBAL_LONS = np.linspace(-180.0, 179.75, 1440, dtype=np.float32)
-EU_LAT_MASK = (GLOBAL_LATS >= 14.0) & (GLOBAL_LATS <= 85.0)
-EU_LON_MASK = (GLOBAL_LONS >= -75.0) & (GLOBAL_LONS <= 75.0)
+EU_LAT_MASK = (GLOBAL_LATS >= 22.0) & (GLOBAL_LATS <= 75.0)
+EU_LON_MASK = (GLOBAL_LONS >= -55.0) & (GLOBAL_LONS <= 55.0)
 EU_LATS = GLOBAL_LATS[EU_LAT_MASK]
 EU_LONS = GLOBAL_LONS[EU_LON_MASK]
 
@@ -58,7 +58,6 @@ EU_LONS = GLOBAL_LONS[EU_LON_MASK]
 def en_son_gfs_calistirmasini_bul(oturum):
     """AWS S3 üzerinde verisi erişilebilir en son GFS (00/06/12/18Z) çalıştırmasını bulur."""
     simdi = datetime.now(timezone.utc)
-    # 00, 06, 12, 18Z adaylarını geriye doğru tara
     en_yakin_saat = (simdi.hour // 6) * 6
     aday = simdi.replace(hour=en_yakin_saat, minute=0, second=0, microsecond=0)
     for _ in range(8):
@@ -130,7 +129,7 @@ def grib_oku(ham_veri, hedef_param_no=None):
 
 
 def adim_verisi_indir(oturum, run_dt, step):
-    """Tek bir tahmin saati için yalnızca gerekli 10 parametreyi parça parça indirir (~1.5 MB)."""
+    """Tek bir tahmin saati için yalnızca gerekli 10 parametreyi parça parça indirir."""
     tarih_str = run_dt.strftime("%Y%m%d")
     saat_str = run_dt.strftime("%H")
     grib_url = f"{AWS_KOK}/gfs.{tarih_str}/{saat_str}/atmos/gfs.t{saat_str}z.pgrb2.0p25.f{step:03d}"
@@ -185,21 +184,13 @@ def adim_verisi_indir(oturum, run_dt, step):
     if "z500" not in veriler or "t850" not in veriler:
         return None
 
-    # Birim dönüşümleri
-    veriler["z500"] = veriler["z500"] / 10.0          # dam
-    veriler["prmsl"] = veriler["prmsl"] / 100.0       # hPa
-    veriler["t2m"] = veriler["t2m"] - 273.15          # °C
-    veriler["t850"] = veriler["t850"] - 273.15        # °C
-    veriler["t500"] = veriler["t500"] - 273.15        # °C
-    if "snod" in veriler:
-        veriler["snod"] = np.clip(np.nan_to_num(veriler["snod"], nan=0.0) * 100.0, 0, 500)
-    else:
-        veriler["snod"] = np.zeros_like(veriler["t2m"])
-
-    if "apcp6" in veriler:
-        veriler["apcp6"] = np.clip(np.nan_to_num(veriler["apcp6"], nan=0.0), 0, 500)
-    else:
-        veriler["apcp6"] = np.zeros_like(veriler["t2m"])
+    veriler["z500"] = veriler["z500"] / 10.0
+    veriler["prmsl"] = veriler["prmsl"] / 100.0
+    veriler["t2m"] = veriler["t2m"] - 273.15
+    veriler["t850"] = veriler["t850"] - 273.15
+    veriler["t500"] = veriler["t500"] - 273.15
+    veriler["snod"] = np.clip(np.nan_to_num(veriler.get("snod", 0.0), nan=0.0) * 100.0, 0, 500)
+    veriler["apcp6"] = np.clip(np.nan_to_num(veriler.get("apcp6", 0.0), nan=0.0), 0, 500)
 
     if "csnow" in veriler:
         veriler["snow_mask"] = np.clip(np.nan_to_num(veriler["csnow"], nan=0.0), 0, 1)
@@ -207,14 +198,13 @@ def adim_verisi_indir(oturum, run_dt, step):
         veriler["snow_mask"] = ((veriler["t850"] <= -2.0) & (veriler["t2m"] <= 1.5)).astype(np.float32)
 
     if "u10" in veriler and "v10" in veriler:
-        veriler["wspd10"] = np.hypot(veriler["u10"], veriler["v10"]) * 3.6  # km/sa
+        veriler["wspd10"] = np.hypot(veriler["u10"], veriler["v10"]) * 3.6
     else:
         veriler["wspd10"] = np.zeros_like(veriler["t2m"])
 
     return veriler
 
 
-# --- RENK SKALALARI ---
 def skala_olustur(seviyeler, renkler, under=None, over=None):
     cmap = mcolors.ListedColormap(renkler)
     if under:
@@ -237,10 +227,10 @@ def weatherbell_kar_skalasi():
     ]
     levels, cols = [], []
     for i, (c1, c2) in enumerate(seg):
-        levels.extend(np.linspace(ticks[i], ticks[i + 1], 4, endpoint=False))
+        levels.extend(np.linspace(ticks[i], ticks[i + 1], 3, endpoint=False))
         r1, r2 = np.array(mcolors.to_rgb(c1)), np.array(mcolors.to_rgb(c2))
-        for k in range(4):
-            t = k / 3.0
+        for k in range(3):
+            t = k / 2.0
             cols.append(tuple(r1 * (1 - t) + r2 * t))
     levels.append(ticks[-1])
     cmap = mcolors.ListedColormap(cols)
@@ -253,17 +243,17 @@ def bolge_ekseni(bolge_kodu):
     if bolge_kodu == "avrupa":
         proj = ccrs.PlateCarree()
         extent = [-46, 48, 28, 72]
-        boyut = (11.5, 7.6)
+        boyut = (10.5, 7.0)
     elif bolge_kodu == "avrupa_lcc":
         proj = ccrs.LambertConformal(central_longitude=12.0, central_latitude=52.0, standard_parallels=(38.0, 62.0))
         extent = [-26, 48, 29, 69]
-        boyut = (11.5, 8.2)
-    else:  # turkiye
+        boyut = (10.5, 7.5)
+    else:
         proj = ccrs.LambertConformal(central_longitude=35.2, central_latitude=39.2, standard_parallels=(36.0, 42.0))
         extent = [24.8, 45.8, 35.0, 42.8]
-        boyut = (11.5, 7.4)
+        boyut = (10.5, 6.8)
 
-    fig = plt.figure(figsize=boyut, dpi=115, facecolor="white")
+    fig = plt.figure(figsize=boyut, dpi=DPI_AYAR, facecolor="white")
     ax = fig.add_axes([0.015, 0.085, 0.97, 0.855], projection=proj)
     ax.set_extent(extent, crs=ccrs.PlateCarree())
     return fig, ax
@@ -286,7 +276,6 @@ def sinirlari_ekle(ax, bolge_kodu, deniz_gri=False):
 
 
 def sehir_degeri_yaz(ax, lons, lats, veri, esik=None, tam_sayi=False):
-    halo = [pe.withStroke(linewidth=2.3, foreground="white", alpha=0.92)]
     for lat, lon in TR_SEHIRLER:
         iy = int(np.argmin(np.abs(lats - lat)))
         ix = int(np.argmin(np.abs(lons - lon)))
@@ -298,43 +287,43 @@ def sehir_degeri_yaz(ax, lons, lats, veri, esik=None, tam_sayi=False):
         metin = f"{val:.0f}" if tam_sayi else f"{val:.1f}"
         ax.text(
             lon, lat, metin, transform=ccrs.PlateCarree(),
-            fontsize=7.6, fontweight="bold", color="#111111",
-            ha="center", va="center", path_effects=halo, zorder=9
+            fontsize=7.2, fontweight="bold", color="#111111",
+            ha="center", va="center",
+            bbox=dict(boxstyle="round,pad=0.12", facecolor="white", alpha=0.72, edgecolor="none"),
+            zorder=9
         )
 
 
 def baslik_ve_kaydet(fig, harita, ticks, birim_etiket, baslik_sol, baslik_sag, dosya_yolu, extend="neither"):
-    fig.text(0.015, 0.955, baslik_sol, fontsize=10.5, fontweight="bold", color="#111111", ha="left", va="bottom")
-    fig.text(0.985, 0.955, baslik_sag, fontsize=10.0, fontweight="semibold", color="#1f2937", ha="right", va="bottom")
+    fig.text(0.015, 0.955, baslik_sol, fontsize=10.0, fontweight="bold", color="#111111", ha="left", va="bottom")
+    fig.text(0.985, 0.955, baslik_sag, fontsize=9.5, fontweight="semibold", color="#1f2937", ha="right", va="bottom")
 
     cax = fig.add_axes([0.04, 0.032, 0.92, 0.022])
     cbar = fig.colorbar(harita, cax=cax, orientation="horizontal", ticks=ticks, extend=extend)
-    cbar.ax.tick_params(labelsize=7.5, length=2, pad=2)
+    cbar.ax.tick_params(labelsize=7.2, length=2, pad=2)
     cbar.set_ticklabels([f"{t:g}" for t in ticks])
     cbar.outline.set_linewidth(0.6)
-    fig.text(0.5, 0.004, birim_etiket, fontsize=8.0, color="#4b5563", ha="center", va="bottom")
+    fig.text(0.5, 0.004, birim_etiket, fontsize=7.8, color="#4b5563", ha="center", va="bottom")
 
     os.makedirs(os.path.dirname(dosya_yolu), exist_ok=True)
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=115)
+    fig.savefig(buf, format="png", dpi=DPI_AYAR)
     plt.close(fig)
     buf.seek(0)
-    Image.open(buf).convert("RGB").save(dosya_yolu, format="WEBP", quality=82, method=4)
+    Image.open(buf).convert("RGB").save(dosya_yolu, format="WEBP", quality=78, method=2)
 
 
 def adim_haritalarini_ciz(paket):
-    """Tek bir tahmin adımı için 3 bölge x 9 parametre = 27 haritayı çizer."""
+    """Tek bir tahmin adımı için seçilen bölgelerde 9 parametreyi çizer."""
     step, run_iso, veriler, bolge_listesi = paket
     run_dt = datetime.fromisoformat(run_iso)
-    valid_tsi = run_dt + timedelta(hours=step + 3)  # TSİ (UTC+3)
+    valid_tsi = run_dt + timedelta(hours=step + 3)
 
     run_str = f"GFS 0.25° • {run_dt.hour:02d}Z ({run_dt.day} {AYLAR[run_dt.month]} {run_dt.year})"
     valid_str = f"+{step}s | {GUNLER[valid_tsi.weekday()]} {valid_tsi.day} {AYLAR[valid_tsi.month]} {valid_tsi.strftime('%H:%M')} TSİ"
 
-    # Türkiye için veriyi önceden küçük dilime indirge
     tr_y = (EU_LATS >= 33.5) & (EU_LATS <= 44.5)
     tr_x = (EU_LONS >= 22.5) & (EU_LONS <= 48.0)
-
     wb_ticks, wb_levels, wb_cmap, wb_norm = weatherbell_kar_skalasi()
 
     for bolge in bolge_listesi:
@@ -347,7 +336,7 @@ def adim_haritalarini_ciz(paket):
 
         cikti = lambda p: os.path.join(CIKTI_KOK, "img", "gfs", bolge, p, f"{step:03d}.webp")
 
-        # 1. 500 hPa Jeopotansiyel & Yer Basıncı (Meteociel tarzı)
+        # 1. 500 hPa Jeopotansiyel & Yer Basıncı
         fig, ax = bolge_ekseni(bolge)
         z_lvl = list(range(492, 605, 4))
         z_cols = [
@@ -359,11 +348,9 @@ def adim_haritalarini_ciz(paket):
         cmap, norm = skala_olustur(z_lvl, z_cols, under="#24002b", over="#140000")
         h = ax.contourf(lons, lats, dilim("z500"), levels=z_lvl, cmap=cmap, norm=norm, extend="both", transform=ccrs.PlateCarree(), zorder=2)
         pr_smooth = gaussian_filter(dilim("prmsl"), sigma=1.4)
-        cs = ax.contour(lons, lats, pr_smooth, levels=range(940, 1065, 5), colors="white", linewidths=1.15, transform=ccrs.PlateCarree(), zorder=5)
+        cs = ax.contour(lons, lats, pr_smooth, levels=range(940, 1065, 5), colors="white", linewidths=1.1, transform=ccrs.PlateCarree(), zorder=5)
         try:
-            lbls = ax.clabel(cs, inline=True, fontsize=7.5, fmt="%d", colors="white")
-            for lb in lbls:
-                lb.set_path_effects([pe.withStroke(linewidth=2.0, foreground="black")])
+            ax.clabel(cs, inline=True, fontsize=7.2, fmt="%d", colors="white")
         except Exception:
             pass
         sinirlari_ekle(ax, bolge)
@@ -377,7 +364,7 @@ def adim_haritalarini_ciz(paket):
         norm = mcolors.BoundaryNorm(t8_lvl, cmap.N)
         t8 = dilim("t850")
         h = ax.contourf(lons, lats, t8, levels=t8_lvl, cmap=cmap, norm=norm, extend="both", transform=ccrs.PlateCarree(), zorder=2)
-        c0 = ax.contour(lons, lats, t8, levels=[0], colors="white", linewidths=1.8, transform=ccrs.PlateCarree(), zorder=5)
+        ax.contour(lons, lats, t8, levels=[0], colors="white", linewidths=1.7, transform=ccrs.PlateCarree(), zorder=5)
         ax.contour(lons, lats, t8, levels=[-12, -8, -4, 4, 8, 12, 16, 20], colors="#111111", linewidths=0.5, alpha=0.55, transform=ccrs.PlateCarree(), zorder=4)
         if bolge == "turkiye":
             sehir_degeri_yaz(ax, lons, lats, t8, tam_sayi=True)
@@ -404,14 +391,14 @@ def adim_haritalarini_ciz(paket):
         norm = mcolors.BoundaryNorm(t2_lvl, cmap.N)
         t2 = dilim("t2m")
         h = ax.contourf(lons, lats, t2, levels=t2_lvl, cmap=cmap, norm=norm, extend="both", transform=ccrs.PlateCarree(), zorder=2)
-        ax.contour(lons, lats, t2, levels=[0], colors="white", linewidths=1.6, transform=ccrs.PlateCarree(), zorder=5)
+        ax.contour(lons, lats, t2, levels=[0], colors="white", linewidths=1.5, transform=ccrs.PlateCarree(), zorder=5)
         if bolge == "turkiye":
             sehir_degeri_yaz(ax, lons, lats, t2, tam_sayi=True)
         sinirlari_ekle(ax, bolge)
         baslik_ve_kaydet(fig, h, list(range(-20, 42, 4)), "2m Yer Sıcaklığı (°C) — Beyaz çizgi: 0°C",
                          f"{run_str} — 2m Sıcaklık", valid_str, cikti("t2m"), extend="both")
 
-        # 5. 6 Saatlik Yağış + Kar Riski (Meteociel tarzı)
+        # 5. 6 Saatlik Yağış + Kar Riski
         fig, ax = bolge_ekseni(bolge)
         p6_lvl = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 20, 25, 30, 40, 55]
         p6_cols = ["#cceeff", "#80d4ff", "#33adff", "#0080ff", "#00cc88", "#00b359",
@@ -429,7 +416,7 @@ def adim_haritalarini_ciz(paket):
         baslik_ve_kaydet(fig, h, p6_lvl, "6 Saatlik Yağış (mm) • Beyaz tarama: Kar riski",
                          f"{run_str} — 6 Saatlik Yağış & Kar Riski", valid_str, cikti("yagis_6s"), extend="max")
 
-        # 6. Toplam Yağış (Cumul précip. — 0h'den itibaren)
+        # 6. Toplam Yağış
         fig, ax = bolge_ekseni(bolge)
         pc_lvl = [0.5, 1, 2, 5, 10, 20, 30, 40, 50, 70, 100, 150, 200, 300]
         pc_cols = ["#ccf2ff", "#80dfff", "#33b5ff", "#0080ff", "#00d98c", "#00b359",
@@ -443,7 +430,7 @@ def adim_haritalarini_ciz(paket):
         baslik_ve_kaydet(fig, h, pc_lvl, "0. Saatten İtibaren Toplam Birikmiş Yağış (mm)",
                          f"{run_str} — Toplam Yağış", valid_str, cikti("toplam_yagis"), extend="max")
 
-        # 7. Kar Örtüsü / Kalınlığı (Hauteur de neige — SNOD cm)
+        # 7. Kar Örtüsü / Kalınlığı
         fig, ax = bolge_ekseni(bolge)
         sn_lvl = [0.2, 1, 2, 4, 6, 10, 15, 20, 30, 40, 60, 80, 100, 150, 200]
         sn_cols = ["#ccf2ff", "#80d4ff", "#1a9cff", "#00cc88", "#33cc33", "#8ce600",
@@ -457,7 +444,7 @@ def adim_haritalarini_ciz(paket):
         baslik_ve_kaydet(fig, h, sn_lvl, "Yerdeki Kar Örtüsü / Kalınlığı (cm)",
                          f"{run_str} — Kar Kalınlığı", valid_str, cikti("kar_ortusu"), extend="max")
 
-        # 8. Toplam Kar Yağışı (10:1 Oranı — WeatherBELL tarzı)
+        # 8. Toplam Kar Yağışı (10:1)
         fig, ax = bolge_ekseni(bolge)
         tot_k = dilim("toplam_kar")
         h = ax.contourf(lons, lats, np.clip(tot_k, 0, 110), levels=wb_levels, cmap=wb_cmap, norm=wb_norm, extend="max", transform=ccrs.PlateCarree(), zorder=2)
@@ -467,7 +454,7 @@ def adim_haritalarini_ciz(paket):
         baslik_ve_kaydet(fig, h, wb_ticks, "0. Saatten İtibaren Toplam Kar Yağışı (10:1 Oranı, cm)",
                          f"{run_str} — Toplam Kar (10:1)", valid_str, cikti("toplam_kar"), extend="max")
 
-        # 9. 10m Rüzgar (km/sa)
+        # 9. 10m Rüzgar
         fig, ax = bolge_ekseni(bolge)
         w_lvl = [10, 20, 30, 40, 50, 60, 70, 85, 100, 120]
         w_cols = ["#ccf2ff", "#80d4ff", "#33adff", "#00cc88", "#66e600",
@@ -495,7 +482,6 @@ def main():
     oturum = requests.Session()
     oturum.headers.update({"User-Agent": "HavaTakipBot/1.0"})
 
-    # Cartopy harita sınırlarını tek seferde önbelleğe al (paralel çizimde çakışma olmasın)
     for sc in ("50m", "10m"):
         list(cfeature.COASTLINE.with_scale(sc).geometries())
         list(cfeature.BORDERS.with_scale(sc).geometries())
@@ -515,7 +501,7 @@ def main():
     gorevler = []
     basarili_adimlar = []
 
-    with ProcessPoolExecutor(max_workers=4) as havuz:
+    with ProcessPoolExecutor(max_workers=2) as havuz:
         for step in ADIMLAR:
             print(f"İndiriliyor: +{step}h...")
             v = adim_verisi_indir(oturum, run_dt, step)
