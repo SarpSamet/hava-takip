@@ -24,7 +24,7 @@ ECMWF_KAYNAKLAR = [
 
 def var_mi(url):
     try:
-        istek = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "HavaTakipBot/2.1"})
+        istek = urllib.request.Request(url, method="GET", headers={"User-Agent": "HavaTakipBot/2.1"})
         with urllib.request.urlopen(istek, timeout=15) as yanit:
             return yanit.status == 200
     except Exception:
@@ -56,8 +56,9 @@ def en_son_ecmwf():
     aday = simdi.replace(hour=(simdi.hour // 12) * 12, minute=0, second=0, microsecond=0)
     for _ in range(6):
         for kok in ECMWF_KAYNAKLAR:
-            if var_mi(ecmwf_idx(kok, aday, 6)):
-                return aday, lambda s, a=aday, k=kok: ecmwf_idx(k, a, s)
+            for adim in (6, 0, 12):
+                if var_mi(ecmwf_idx(kok, aday, adim)):
+                    return aday, lambda s, a=aday, k=kok: ecmwf_idx(k, a, s)
         aday -= timedelta(hours=12)
     return None, None
 
