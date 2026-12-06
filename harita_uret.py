@@ -242,6 +242,19 @@ def gfs_adim_indir(oturum, run_dt, step):
 
 
 # --- ECMWF 0.25° VERİ İNDİRME ---
+def _ecmwf_index_hazir_mi(oturum, kok, aday, step):
+    t = aday.strftime("%Y%m%d")
+    h = aday.strftime("%H")
+    url = f"{kok}/{t}/{h}z/ifs/0p25/oper/{t}{h}0000-{step}h-oper-fc.index"
+    try:
+        r = oturum.get(url, stream=True, timeout=15)
+        ok = r.status_code == 200
+        r.close()
+        return ok
+    except requests.RequestException:
+        return False
+
+
 def en_son_ecmwf_calistirmasini_bul(oturum):
     """Erişilebilen en son ECMWF 00Z/12Z çalıştırmasını bulur (önce AWS, olmazsa Google yansısı)."""
     global ECMWF_KOK
@@ -249,17 +262,10 @@ def en_son_ecmwf_calistirmasini_bul(oturum):
     en_yakin_saat = (simdi.hour // 12) * 12
     aday = simdi.replace(hour=en_yakin_saat, minute=0, second=0, microsecond=0)
     for _ in range(6):
-        tarih_str = aday.strftime("%Y%m%d")
-        saat_str = aday.strftime("%H")
         for kok in ECMWF_KAYNAKLAR:
-            test_url = f"{kok}/{tarih_str}/{saat_str}z/ifs/0p25/oper/{tarih_str}{saat_str}0000-6h-oper-fc.index"
-            try:
-                r = oturum.head(test_url, timeout=15)
-                if r.status_code == 200:
-                    ECMWF_KOK = kok
-                    return aday
-            except requests.RequestException:
-                pass
+            if _ecmwf_index_hazir_mi(oturum, kok, aday, 6) or _ecmwf_index_hazir_mi(oturum, kok, aday, 0):
+                ECMWF_KOK = kok
+                return aday
         aday -= timedelta(hours=12)
     raise RuntimeError("Güncel ECMWF verisi bulunamadı.")
 
