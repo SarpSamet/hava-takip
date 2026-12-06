@@ -1,0 +1,8 @@
+requests
+numpy
+scipy
+pillow
+matplotlib
+cartopy
+shapely
+eccodes
