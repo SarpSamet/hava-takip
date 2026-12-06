@@ -2,6 +2,8 @@ import os
 import sys
 import json
 import time
+import shutil
+import argparse
 import tempfile
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -26,8 +28,14 @@ eccodes.codes_grib_multi_support_on()
 # --- AYARLAR ---
 ADIMLAR = list(range(6, 193, 6))  # 6h - 192h (6 saatlik adımlar, 32 harita)
 CIKTI_KOK = "site"
-AWS_KOK = "https://noaa-gfs-bdp-pds.s3.amazonaws.com"
+GFS_AWS_KOK = "https://noaa-gfs-bdp-pds.s3.amazonaws.com"
+ECMWF_AWS_KOK = "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com"
 DPI_AYAR = 100
+
+MODEL_BASLIK = {
+    "gfs": "GFS 0.25°",
+    "ecmwf": "ECMWF 0.25°",
+}
 
 AYLAR = {
     1: "Oca", 2: "Şub", 3: "Mar", 4: "Nis", 5: "May", 6: "Haz",
@@ -48,7 +56,7 @@ TR_SEHIRLER = [
     (37.57, 43.74),
 ]
 
-# Küresel GFS 0.25° koordinatları (-90..90, -180..179.75)
+# Küresel 0.25° koordinatları (-90..90, -180..179.75)
 GLOBAL_LATS = np.linspace(-90.0, 90.0, 721, dtype=np.float32)
 GLOBAL_LONS = np.linspace(-180.0, 179.75, 1440, dtype=np.float32)
 EU_LAT_MASK = (GLOBAL_LATS >= 20.0) & (GLOBAL_LATS <= 78.0)
@@ -56,19 +64,58 @@ EU_LON_MASK = (GLOBAL_LONS >= -60.0) & (GLOBAL_LONS <= 70.0)
 EU_LATS = GLOBAL_LATS[EU_LAT_MASK]
 EU_LONS = GLOBAL_LONS[EU_LON_MASK]
 
-# Önbellek: Bölge projeksiyonları ve kırpılmış sınırlar (tek seferde hazırlanır)
 BOLGE_CACHE = {}
 
 
+def grib_oku(ham_veri, hedef_param_no=None):
+    with tempfile.NamedTemporaryFile(delete=False) as tf:
+        tf.write(ham_veri)
+        yol = tf.name
+    try:
+        with open(yol, "rb") as f:
+            while True:
+                gid = eccodes.codes_grib_new_from_file(f)
+                if gid is None:
+                    break
+                try:
+                    if hedef_param_no is not None:
+                        if eccodes.codes_get(gid, "parameterNumber") != hedef_param_no:
+                            continue
+                    ni = eccodes.codes_get(gid, "Ni")
+                    nj = eccodes.codes_get(gid, "Nj")
+                    vals = eccodes.codes_get_values(gid).reshape(nj, ni).astype(np.float32)
+                    if eccodes.codes_get(gid, "bitmapPresent") == 1:
+                        mv = eccodes.codes_get(gid, "missingValue")
+                        vals[vals == mv] = np.nan
+
+                    # Boylam başlangıcını otomatik algıla (0..360 -> -180..180)
+                    lon0 = eccodes.codes_get(gid, "longitudeOfFirstGridPointInDegrees")
+                    if 0.0 <= lon0 < 180.0:
+                        vals = np.roll(vals, ni // 2, axis=1)
+
+                    # Enlem yönünü otomatik algıla (90..-90 -> -90..90)
+                    lat0 = eccodes.codes_get(gid, "latitudeOfFirstGridPointInDegrees")
+                    if lat0 > 0:
+                        vals = vals[::-1, :]
+
+                    return vals[np.ix_(EU_LAT_MASK, EU_LON_MASK)].copy()
+                finally:
+                    eccodes.codes_release(gid)
+    finally:
+        if os.path.exists(yol):
+            os.remove(yol)
+    return None
+
+
+# --- GFS VERİ İNDİRME ---
 def en_son_gfs_calistirmasini_bul(oturum):
-    """AWS S3 üzerinde verisi erişilebilir en son GFS (00/06/12/18Z) çalıştırmasını bulur."""
     simdi = datetime.now(timezone.utc)
     en_yakin_saat = (simdi.hour // 6) * 6
     aday = simdi.replace(hour=en_yakin_saat, minute=0, second=0, microsecond=0)
     for _ in range(8):
         tarih_str = aday.strftime("%Y%m%d")
         saat_str = aday.strftime("%H")
-        test_url = f"{AWS_KOK}/gfs.{tarih_str}/{saat_str}/atmos/gfs.t{saat_str}z.pgrb2.0p25.f024.idx"
+        test_url = f"{GFS_AWS_KOK}/gfs.{tarih_str}/{saat_str}/atmos/gfs.t{saat_str}z.pgrb2.0p25.f006.idx"
         try:
             r = oturum.head(test_url, timeout=15)
             if r.status_code == 200:
@@ -103,41 +150,10 @@ def aralik_bul(satirlar, idx_i):
     return baslangic, bitis
 
 
-def grib_oku(ham_veri, hedef_param_no=None):
-    with tempfile.NamedTemporaryFile(delete=False) as tf:
-        tf.write(ham_veri)
-        yol = tf.name
-    try:
-        with open(yol, "rb") as f:
-            while True:
-                gid = eccodes.codes_grib_new_from_file(f)
-                if gid is None:
-                    break
-                try:
-                    if hedef_param_no is not None:
-                        if eccodes.codes_get(gid, "parameterNumber") != hedef_param_no:
-                            continue
-                    ni = eccodes.codes_get(gid, "Ni")
-                    nj = eccodes.codes_get(gid, "Nj")
-                    vals = eccodes.codes_get_values(gid).reshape(nj, ni).astype(np.float32)
-                    if eccodes.codes_get(gid, "bitmapPresent") == 1:
-                        mv = eccodes.codes_get(gid, "missingValue")
-                        vals[vals == mv] = np.nan
-                    vals = np.roll(vals, ni // 2, axis=1)[::-1, :]
-                    return vals[np.ix_(EU_LAT_MASK, EU_LON_MASK)].copy()
-                finally:
-                    eccodes.codes_release(gid)
-    finally:
-        if os.path.exists(yol):
-            os.remove(yol)
-    return None
-
-
-def adim_verisi_indir(oturum, run_dt, step):
-    """Tek bir tahmin saati için yalnızca gerekli 10 parametreyi indirir."""
+def gfs_adim_indir(oturum, run_dt, step):
     tarih_str = run_dt.strftime("%Y%m%d")
     saat_str = run_dt.strftime("%H")
-    grib_url = f"{AWS_KOK}/gfs.{tarih_str}/{saat_str}/atmos/gfs.t{saat_str}z.pgrb2.0p25.f{step:03d}"
+    grib_url = f"{GFS_AWS_KOK}/gfs.{tarih_str}/{saat_str}/atmos/gfs.t{saat_str}z.pgrb2.0p25.f{step:03d}"
     idx_url = grib_url + ".idx"
 
     r_idx = oturum.get(idx_url, timeout=25)
@@ -147,16 +163,16 @@ def adim_verisi_indir(oturum, run_dt, step):
 
     apcp_etiket = f"{step - 6}-{step} hour acc"
     hedefler = {
-        "z500":   lambda s: s["var"] == "HGT" and s["level"] == "500 mb",
-        "prmsl":  lambda s: s["var"] == "PRMSL" and s["level"] == "mean sea level",
-        "t2m":    lambda s: s["var"] == "TMP" and s["level"] == "2 m above ground",
-        "t850":   lambda s: s["var"] == "TMP" and s["level"] == "850 mb",
-        "t500":   lambda s: s["var"] == "TMP" and s["level"] == "500 mb",
-        "u10":    lambda s: s["var"] == "UGRD" and s["level"] == "10 m above ground",
-        "v10":    lambda s: s["var"] == "VGRD" and s["level"] == "10 m above ground",
-        "snod":   lambda s: s["var"] == "SNOD" and s["level"] == "surface",
-        "apcp6":  lambda s: s["var"] == "APCP" and s["level"] == "surface" and apcp_etiket in s["ftime"],
-        "csnow":  lambda s: s["var"] == "CSNOW" and s["level"] == "surface",
+        "z500":  lambda s: s["var"] == "HGT" and s["level"] == "500 mb",
+        "prmsl": lambda s: s["var"] == "PRMSL" and s["level"] == "mean sea level",
+        "t2m":   lambda s: s["var"] == "TMP" and s["level"] == "2 m above ground",
+        "t850":  lambda s: s["var"] == "TMP" and s["level"] == "850 mb",
+        "t500":  lambda s: s["var"] == "TMP" and s["level"] == "500 mb",
+        "u10":   lambda s: s["var"] == "UGRD" and s["level"] == "10 m above ground",
+        "v10":   lambda s: s["var"] == "VGRD" and s["level"] == "10 m above ground",
+        "snod":  lambda s: s["var"] == "SNOD" and s["level"] == "surface",
+        "apcp6": lambda s: s["var"] == "APCP" and s["level"] == "surface" and apcp_etiket in s["ftime"],
+        "csnow": lambda s: s["var"] == "CSNOW" and s["level"] == "surface",
     }
 
     indirme_onbellek = {}
@@ -194,16 +210,8 @@ def adim_verisi_indir(oturum, run_dt, step):
     veriler["t2m"] = veriler["t2m"] - 273.15
     veriler["t850"] = veriler["t850"] - 273.15
     veriler["t500"] = veriler["t500"] - 273.15
-
-    if "snod" in veriler:
-        veriler["snod"] = np.clip(np.nan_to_num(veriler["snod"], nan=0.0) * 100.0, 0, 500)
-    else:
-        veriler["snod"] = np.zeros_like(veriler["t2m"])
-
-    if "apcp6" in veriler:
-        veriler["apcp6"] = np.clip(np.nan_to_num(veriler["apcp6"], nan=0.0), 0, 500)
-    else:
-        veriler["apcp6"] = np.zeros_like(veriler["t2m"])
+    veriler["snod"] = np.clip(np.nan_to_num(veriler.get("snod", np.zeros_like(veriler["t2m"])), nan=0.0) * 100.0, 0, 500)
+    veriler["apcp6"] = np.clip(np.nan_to_num(veriler.get("apcp6", np.zeros_like(veriler["t2m"])), nan=0.0), 0, 500)
 
     if "csnow" in veriler:
         veriler["snow_mask"] = np.clip(np.nan_to_num(veriler["csnow"], nan=0.0), 0, 1)
@@ -220,8 +228,104 @@ def adim_verisi_indir(oturum, run_dt, step):
     return veriler
 
 
+# --- ECMWF 0.25° VERİ İNDİRME ---
+def en_son_ecmwf_calistirmasini_bul(oturum):
+    """AWS üzerinde erişilebilir en son ECMWF 00Z/12Z çalıştırmasını bulur."""
+    simdi = datetime.now(timezone.utc)
+    en_yakin_saat = (simdi.hour // 12) * 12
+    aday = simdi.replace(hour=en_yakin_saat, minute=0, second=0, microsecond=0)
+    for _ in range(6):
+        tarih_str = aday.strftime("%Y%m%d")
+        saat_str = aday.strftime("%H")
+        test_url = f"{ECMWF_AWS_KOK}/{tarih_str}/{saat_str}z/ifs/0p25/oper/{tarih_str}{saat_str}0000-6h-oper-fc.index"
+        try:
+            r = oturum.head(test_url, timeout=15)
+            if r.status_code == 200:
+                return aday
+        except requests.RequestException:
+            pass
+        aday -= timedelta(hours=12)
+    raise RuntimeError("Güncel ECMWF verisi bulunamadı.")
+
+
+def ecmwf_adim_indir(oturum, run_dt, step):
+    tarih_str = run_dt.strftime("%Y%m%d")
+    saat_str = run_dt.strftime("%H")
+    kok = f"{ECMWF_AWS_KOK}/{tarih_str}/{saat_str}z/ifs/0p25/oper/{tarih_str}{saat_str}0000-{step}h-oper-fc"
+    grib_url = kok + ".grib2"
+    idx_url = kok + ".index"
+
+    r_idx = oturum.get(idx_url, timeout=25)
+    if r_idx.status_code != 200:
+        return None
+
+    kayitlar = []
+    for satir in r_idx.text.strip().splitlines():
+        try:
+            kayitlar.append(json.loads(satir))
+        except json.JSONDecodeError:
+            continue
+
+    hedefler = {
+        "z500":  lambda k: k.get("param") == "gh" and str(k.get("levelist")) == "500",
+        "prmsl": lambda k: k.get("param") == "msl",
+        "t2m":   lambda k: k.get("param") == "2t",
+        "t850":  lambda k: k.get("param") == "t" and str(k.get("levelist")) == "850",
+        "t500":  lambda k: k.get("param") == "t" and str(k.get("levelist")) == "500",
+        "u10":   lambda k: k.get("param") == "10u",
+        "v10":   lambda k: k.get("param") == "10v",
+        "tp":    lambda k: k.get("param") == "tp",
+        "snod":  lambda k: k.get("param") in ("sd", "sde"),
+    }
+
+    veriler = {}
+    for anahtar, kosul in hedefler.items():
+        eslesen = [k for k in kayitlar if kosul(k)]
+        if not eslesen:
+            continue
+        bas = int(eslesen[0]["_offset"])
+        bit = bas + int(eslesen[0]["_length"]) - 1
+        for _ in range(3):
+            try:
+                rr = oturum.get(grib_url, headers={"Range": f"bytes={bas}-{bit}"}, timeout=30)
+                if rr.status_code in (200, 206):
+                    arr = grib_oku(rr.content)
+                    if arr is not None:
+                        veriler[anahtar] = arr
+                    break
+            except requests.RequestException:
+                time.sleep(1)
+
+    if not all(k in veriler for k in ("z500", "prmsl", "t2m", "t850", "t500")):
+        return None
+
+    veriler["z500"] = veriler["z500"] / 10.0
+    veriler["prmsl"] = veriler["prmsl"] / 100.0
+    veriler["t2m"] = veriler["t2m"] - 273.15
+    veriler["t850"] = veriler["t850"] - 273.15
+    veriler["t500"] = veriler["t500"] - 273.15
+
+    # ECMWF tp: 0. saatten itibaren birikmiş metre -> mm
+    veriler["tp_cum"] = np.clip(np.nan_to_num(veriler.get("tp", np.zeros_like(veriler["t2m"])), nan=0.0) * 1000.0, 0, 1500)
+    veriler["snow_mask"] = ((veriler["t850"] <= -2.0) & (veriler["t2m"] <= 1.5)).astype(np.float32)
+
+    if "snod" in veriler:
+        veriler["snod"] = np.clip(np.nan_to_num(veriler["snod"], nan=0.0) * 1000.0, 0, 500)
+    else:
+        veriler["snod"] = None
+
+    if "u10" in veriler and "v10" in veriler:
+        veriler["wspd10"] = np.hypot(veriler["u10"], veriler["v10"]) * 3.6
+    else:
+        veriler["u10"] = np.zeros_like(veriler["t2m"])
+        veriler["v10"] = np.zeros_like(veriler["t2m"])
+        veriler["wspd10"] = np.zeros_like(veriler["t2m"])
+
+    return veriler
+
+
+# --- HARİTA ALTYAPISI ---
 def katman_hazirla(feature, minx, miny, maxx, maxy, proj, is_pc=False):
-    """Harita sınırlarını bölge kutusuna kırpar ve bir kez projeksiyona çevirir."""
     kutu = box(minx, miny, maxx, maxy)
     sonuc = []
     for g in feature.geometries():
@@ -252,7 +356,6 @@ def katman_hazirla(feature, minx, miny, maxx, maxy, proj, is_pc=False):
 
 
 def bolgeleri_hazirla():
-    """Tüm bölgelerin projeksiyon ızgaralarını ve kırpılmış harita sınırlarını 1 kez hazırlar."""
     print("Harita sınırları ve projeksiyonlar hazırlanıyor...")
     t0 = time.time()
 
@@ -373,7 +476,8 @@ def weatherbell_kar_skalasi():
 
 def bolge_ekseni(b, deniz_gri=False):
     fig = plt.figure(figsize=b["boyut"], dpi=DPI_AYAR, facecolor="white")
-    ax = fig.add_axes([0.015, 0.085, 0.97, 0.855], projection=b["proj"])
+    # Alt skala ve etiket için genişletilmiş boşluk
+    ax = fig.add_axes([0.015, 0.105, 0.97, 0.835], projection=b["proj"])
     ax.set_extent(b["extent"], crs=ccrs.PlateCarree())
     if deniz_gri:
         ax.set_facecolor("#b8bcc4")
@@ -417,12 +521,13 @@ def baslik_ve_kaydet(fig, harita, ticks, birim_etiket, baslik_sol, baslik_sag, d
     fig.text(0.015, 0.955, baslik_sol, fontsize=10.0, fontweight="bold", color="#111111", ha="left", va="bottom")
     fig.text(0.985, 0.955, baslik_sag, fontsize=9.5, fontweight="bold", color="#1f2937", ha="right", va="bottom")
 
-    cax = fig.add_axes([0.04, 0.032, 0.92, 0.022])
+    # Skala çubuğu yukarı alındı, alt yazı sayılarla çakışmaz
+    cax = fig.add_axes([0.04, 0.056, 0.92, 0.020])
     cbar = fig.colorbar(harita, cax=cax, orientation="horizontal", ticks=ticks, extend=extend)
     cbar.ax.tick_params(labelsize=7.2, length=2, pad=2)
     cbar.set_ticklabels([f"{t:g}" for t in ticks])
     cbar.outline.set_linewidth(0.6)
-    fig.text(0.5, 0.004, birim_etiket, fontsize=7.8, color="#4b5563", ha="center", va="bottom")
+    fig.text(0.5, 0.008, birim_etiket, fontsize=7.8, color="#4b5563", ha="center", va="bottom")
 
     os.makedirs(os.path.dirname(dosya_yolu), exist_ok=True)
     fig.canvas.draw()
@@ -432,20 +537,18 @@ def baslik_ve_kaydet(fig, harita, ticks, birim_etiket, baslik_sol, baslik_sag, d
 
 
 def adim_haritalarini_ciz(paket):
-    """Tek bir tahmin adımı için 3 bölge x 9 parametre = 27 haritayı hızla çizer."""
-    step, run_iso, veriler, bolge_listesi = paket
+    model, step, run_iso, veriler, bolge_listesi = paket
     if not BOLGE_CACHE:
         bolgeleri_hazirla()
 
     run_dt = datetime.fromisoformat(run_iso)
     valid_tsi = run_dt + timedelta(hours=step + 3)
 
-    run_str = f"GFS 0.25° • {run_dt.hour:02d}Z ({run_dt.day} {AYLAR[run_dt.month]} {run_dt.year})"
+    run_str = f"{MODEL_BASLIK[model]} • {run_dt.hour:02d}Z ({run_dt.day} {AYLAR[run_dt.month]} {run_dt.year})"
     valid_str = f"+{step}s | {GUNLER[valid_tsi.weekday()]} {valid_tsi.day} {AYLAR[valid_tsi.month]} {valid_tsi.strftime('%H:%M')} TSİ"
 
     wb_ticks, wb_levels, wb_cmap, wb_norm = weatherbell_kar_skalasi()
 
-    # Sabit renk skalaları
     z_lvl = list(range(492, 605, 4))
     z_cols = [
         "#3b0047", "#5c006e", "#82008a", "#5e004f", "#331466", "#1a248f", "#0033cc",
@@ -496,9 +599,9 @@ def adim_haritalarini_ciz(paket):
         else:
             dilim = lambda k: veriler[k]
 
-        cikti = lambda p: os.path.join(CIKTI_KOK, "img", "gfs", bolge, p, f"{step:03d}.webp")
+        cikti = lambda p: os.path.join(CIKTI_KOK, "img", model, bolge, p, f"{step:03d}.webp")
 
-        # 1. 500 hPa Jeopotansiyel & Yer Basıncı
+        # 1. 500 hPa & Basınç
         fig, ax = bolge_ekseni(b)
         h = ax.contourf(X, Y, dilim("z500"), levels=z_lvl, cmap=z_cmap, norm=z_norm, extend="both", zorder=2)
         pr_smooth = gaussian_filter(dilim("prmsl"), sigma=1.4)
@@ -607,65 +710,125 @@ def adim_haritalarini_ciz(paket):
     return step
 
 
-def main():
+def model_calistir(model, oturum):
     t_bas = time.time()
-    oturum = requests.Session()
-    oturum.headers.update({"User-Agent": "HavaTakipBot/1.0"})
+    run_dt = en_son_gfs_calistirmasini_bul(oturum) if model == "gfs" else en_son_ecmwf_calistirmasini_bul(oturum)
+    run_iso = run_dt.isoformat()
+    print(f"[{model.upper()}] Aktif güncelleme: {run_dt.strftime('%Y-%m-%d %HZ')}")
 
-    bolgeleri_hazirla()
-
-    run_dt = en_son_gfs_calistirmasini_bul(oturum)
-    print(f"Aktif GFS güncellemesi: {run_dt.strftime('%Y-%m-%d %HZ')}")
-
-    bolgeler = ["turkiye", "avrupa_lcc", "avrupa"]
+    meta_yol = os.path.join(CIKTI_KOK, "data", f"{model}_meta.json")
+    durum_yol = os.path.join(CIKTI_KOK, ".state", f"{model}_state.npz")
+    mevcut_adimlar = set()
     birikmis_yagis = None
     birikmis_kar = None
+
+    # Aynı çalıştırma devam ediyorsa önceki dalganın durumunu yükle
+    if os.path.exists(meta_yol):
+        try:
+            with open(meta_yol, "r", encoding="utf-8") as f:
+                eski_meta = json.load(f)
+            if eski_meta.get("run_iso") == run_iso:
+                mevcut_adimlar = set(eski_meta.get("adimlar", []))
+                if os.path.exists(durum_yol):
+                    npz = np.load(durum_yol)
+                    birikmis_yagis = npz["yagis"]
+                    birikmis_kar = npz["kar"]
+                print(f"[{model.upper()}] Önceki dalgadan {len(mevcut_adimlar)} adım korunuyor.")
+            else:
+                model_img_dir = os.path.join(CIKTI_KOK, "img", model)
+                if os.path.exists(model_img_dir):
+                    shutil.rmtree(model_img_dir)
+                print(f"[{model.upper()}] Yeni çalıştırma başladı, eski haritalar temizlendi.")
+        except Exception:
+            pass
+
+    kalan_adimlar = [s for s in ADIMLAR if s not in mevcut_adimlar]
+    if not kalan_adimlar:
+        print(f"[{model.upper()}] Tüm 192 saat zaten güncel, işlem atlandı.")
+        return False
+
+    bolgeler = ["turkiye", "avrupa_lcc", "avrupa"]
     gorevler = []
-    basarili_adimlar = []
+    yeni_adimlar = []
 
     cekirdek = os.cpu_count() or 2
     with ProcessPoolExecutor(max_workers=cekirdek) as havuz:
-        for step in ADIMLAR:
-            v = adim_verisi_indir(oturum, run_dt, step)
+        for step in kalan_adimlar:
+            v = gfs_adim_indir(oturum, run_dt, step) if model == "gfs" else ecmwf_adim_indir(oturum, run_dt, step)
             if v is None:
-                print(f"+{step}h henüz hazır değil, atlanıyor.")
-                continue
+                print(f"[{model.upper()}] +{step}h henüz hazır değil, bu dalga burada bitiyor.")
+                break
 
-            if birikmis_yagis is None:
-                birikmis_yagis = v["apcp6"].copy()
-                birikmis_kar = (v["apcp6"] * v["snow_mask"]).copy()
+            if model == "gfs":
+                if birikmis_yagis is None:
+                    birikmis_yagis = v["apcp6"].copy()
+                    birikmis_kar = (v["apcp6"] * v["snow_mask"]).copy()
+                else:
+                    birikmis_yagis = birikmis_yagis + v["apcp6"]
+                    birikmis_kar = birikmis_kar + (v["apcp6"] * v["snow_mask"])
             else:
-                birikmis_yagis = birikmis_yagis + v["apcp6"]
-                birikmis_kar = birikmis_kar + (v["apcp6"] * v["snow_mask"])
+                # ECMWF tp_cum 0. saatten itibaren birikmiş değerdir
+                if birikmis_yagis is None:
+                    v["apcp6"] = v["tp_cum"].copy()
+                    birikmis_yagis = v["tp_cum"].copy()
+                    birikmis_kar = (v["apcp6"] * v["snow_mask"]).copy()
+                else:
+                    v["apcp6"] = np.clip(v["tp_cum"] - birikmis_yagis, 0, 500)
+                    birikmis_yagis = v["tp_cum"].copy()
+                    birikmis_kar = birikmis_kar + (v["apcp6"] * v["snow_mask"])
+                if v["snod"] is None:
+                    v["snod"] = birikmis_kar.copy()
 
             v["toplam_yagis"] = birikmis_yagis.copy()
             v["toplam_kar"] = birikmis_kar.copy()
 
-            print(f"İndi ve çizime alındı: +{step}h")
-            gorevler.append(havuz.submit(adim_haritalarini_ciz, (step, run_dt.isoformat(), v, bolgeler)))
+            print(f"[{model.upper()}] İndi ve çizime alındı: +{step}h")
+            gorevler.append(havuz.submit(adim_haritalarini_ciz, (model, step, run_iso, v, bolgeler)))
 
         toplam = len(gorevler)
         for i, g in enumerate(as_completed(gorevler), 1):
             st = g.result()
-            basarili_adimlar.append(st)
-            print(f"Çizildi: +{st}h ({i}/{toplam})")
+            yeni_adimlar.append(st)
+            print(f"[{model.upper()}] Çizildi: +{st}h ({i}/{toplam})")
 
-    basarili_adimlar.sort()
+    if not yeni_adimlar:
+        print(f"[{model.upper()}] Bu dalgada yeni saat bulunamadı.")
+        return False
+
+    tum_adimlar = sorted(mevcut_adimlar.union(yeni_adimlar))
     simdi_tsi = datetime.now(timezone.utc) + timedelta(hours=3)
     meta = {
-        "model": "gfs",
+        "model": model,
         "run_etiket": f"{run_dt.hour:02d}Z • {run_dt.day} {AYLAR[run_dt.month]} {run_dt.year}",
-        "run_iso": run_dt.isoformat(),
+        "run_iso": run_iso,
         "guncellenme_tsi": simdi_tsi.strftime("%d.%m.%Y %H:%M TSİ"),
-        "adimlar": basarili_adimlar,
+        "adimlar": tum_adimlar,
         "bolgeler": bolgeler,
     }
-    meta_yol = os.path.join(CIKTI_KOK, "data", "gfs_meta.json")
     os.makedirs(os.path.dirname(meta_yol), exist_ok=True)
     with open(meta_yol, "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
 
-    print(f"Tamamlandı! {len(basarili_adimlar)} adım toplam {time.time() - t_bas:.1f} saniyede üretildi.")
+    if birikmis_yagis is not None:
+        os.makedirs(os.path.dirname(durum_yol), exist_ok=True)
+        np.savez_compressed(durum_yol, yagis=birikmis_yagis, kar=birikmis_kar)
+
+    print(f"[{model.upper()}] Tamamlandı! +{len(yeni_adimlar)} yeni adım (toplam {len(tum_adimlar)}/32) {time.time() - t_bas:.1f} sn.")
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", choices=["gfs", "ecmwf", "ikisi"], default="gfs")
+    args = parser.parse_args()
+
+    oturum = requests.Session()
+    oturum.headers.update({"User-Agent": "HavaTakipBot/2.0"})
+    bolgeleri_hazirla()
+
+    modeller = ["gfs", "ecmwf"] if args.model == "ikisi" else [args.model]
+    for m in modeller:
+        model_calistir(m, oturum)
 
 
 if __name__ == "__main__":
