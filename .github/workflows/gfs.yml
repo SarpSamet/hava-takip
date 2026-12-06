@@ -2,13 +2,10 @@ name: GFS & ECMWF Otomatik Harita Güncelleme
 
 on:
   schedule:
-    # Hafif kontrol (kontrol.py) her turda ~1 dk sürer; yeni veri yoksa harita üretilmez.
-    # GitHub zamanlanmış işleri geciktirir ya da atlayabilir; bu yüzden yayın pencerelerinde
-    # tek tek hedef saat yerine sık aralıkla (15 dk) yoklanır. Dakikalar :00'dan kaçınır (yoğunluk).
-    # GFS (00/06/12/18Z), veri ~+3,5s ile +5s arası çıkar -> 03:37-05:52 UTC (ve +6s katları)
+    # GFS (00/06/12/18Z) -> 03:37-05:52 UTC (ve +6s katları)
     - cron: "37,52 3,9,15,21 * * *"
     - cron: "7,22,37,52 4,5,10,11,16,17,22,23 * * *"
-    # ECMWF (00/12Z), veri ~+6,5s ile +9s arası çıkar -> 06:37-09:52 UTC ve 18:37-21:52 UTC
+    # ECMWF (00/12Z) -> 06:37-09:52 UTC ve 18:37-21:52 UTC
     - cron: "37,52 6,18 * * *"
     - cron: "7,22,37,52 7,8,9,19,20,21 * * *"
   push:
@@ -31,7 +28,7 @@ on:
           - ikisi
           - gfs
           - ecmwf
-          - otomatik   # yalnızca yeni veri olan modeli üretir (zamanlanmış çalışmayla aynı)
+          - otomatik
       bastan:
         description: "Mevcut haritaları sil, baştan üret (görünüm değiştirdiysen)"
         required: false
