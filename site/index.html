@@ -31,7 +31,6 @@
       flex-direction: column;
     }
 
-    /* Üst Ana Menü */
     header {
       background: #0b1120;
       border-bottom: 1px solid var(--border);
@@ -93,7 +92,7 @@
       transition: all 0.15s ease;
     }
 
-    .nav-btn:hover:not(:disabled) {
+    .nav-btn:hover {
       border-color: var(--accent);
       background: #26354d;
     }
@@ -112,20 +111,6 @@
     .nav-btn.snow-tab.active {
       background: #7e22ce;
       border-color: var(--snow);
-    }
-
-    .nav-btn:disabled {
-      opacity: 0.48;
-      cursor: not-allowed;
-    }
-
-    .badge-soon {
-      font-size: 0.65rem;
-      padding: 1px 5px;
-      border-radius: 99px;
-      background: #334155;
-      color: #cbd5e1;
-      font-weight: 500;
     }
 
     .run-meta {
@@ -147,7 +132,6 @@
       font-size: 0.78rem;
     }
 
-    /* Kontrol Şeridi (Bölge & Parametreler) */
     .controls-bar {
       background: var(--panel-2);
       border-bottom: 1px solid var(--border);
@@ -213,7 +197,6 @@
       border-color: #c084fc;
     }
 
-    /* Ana İçerik: Sol Saat Listesi + Sağ Harita */
     main {
       flex: 1;
       display: grid;
@@ -225,7 +208,6 @@
       margin: 0 auto;
     }
 
-    /* Sol Saat Paneli */
     .hours-panel {
       background: var(--panel);
       border: 1px solid var(--border);
@@ -308,7 +290,6 @@
       color: #e0f2fe;
     }
 
-    /* Harita Alanı */
     .viewer-panel {
       background: var(--panel);
       border: 1px solid var(--border);
@@ -413,7 +394,6 @@
 
     .hidden { display: none !important; }
 
-    /* Mobil Uyumluluk */
     @media (max-width: 900px) {
       main {
         grid-template-columns: 1fr;
@@ -451,15 +431,13 @@
     </div>
 
     <nav class="top-nav" aria-label="Model ve Harita Menüsü">
-      <button class="nav-btn active" data-mode="gfs">GFS 0.25°</button>
-      <button class="nav-btn" disabled title="Yakında eklenecek">ECMWF <span class="badge-soon">Yakında</span></button>
-      <button class="nav-btn" disabled title="Yakında eklenecek">ICON <span class="badge-soon">Yakında</span></button>
-      <button class="nav-btn" disabled title="Yakında eklenecek">UKMO <span class="badge-soon">Yakında</span></button>
+      <button class="nav-btn active" data-model="gfs">GFS 0.25°</button>
+      <button class="nav-btn" data-model="ecmwf">ECMWF 0.25°</button>
 
       <span class="nav-sep"></span>
 
-      <button class="nav-btn rain-tab" data-mode="toplam_yagis">💧 Toplam Yağış</button>
-      <button class="nav-btn snow-tab" data-mode="toplam_kar">❄️ Toplam Kar</button>
+      <button class="nav-btn rain-tab" data-shortcut="toplam_yagis">💧 Toplam Yağış</button>
+      <button class="nav-btn snow-tab" data-shortcut="toplam_kar">❄️ Toplam Kar</button>
     </nav>
 
     <div class="run-meta">
@@ -469,7 +447,6 @@
   </header>
 
   <section class="controls-bar">
-    <!-- Bölge Seçimi (Her modda görünür) -->
     <div class="control-row">
       <div class="ctrl-group">
         <span class="ctrl-label">Bölge:</span>
@@ -479,8 +456,7 @@
       </div>
     </div>
 
-    <!-- GFS Parametreleri (GFS modunda görünür) -->
-    <div class="control-row" id="gfsParamRow">
+    <div class="control-row" id="modelParamRow">
       <div class="ctrl-group">
         <span class="ctrl-label">Basınç:</span>
         <button class="chip-btn param active" data-param="z500">500 hPa & Basınç</button>
@@ -507,7 +483,6 @@
       </div>
     </div>
 
-    <!-- Toplam Yağış / Toplam Kar için Hızlı Zaman Aralığı Seçici -->
     <div class="control-row hidden" id="intervalRow">
       <div class="ctrl-group">
         <span class="ctrl-label" id="intervalTitle">Toplam Süre Aralığı:</span>
@@ -553,26 +528,30 @@
         <img id="mapImg" alt="Meteoroloji Haritası" class="hidden" />
         <div class="status-box" id="statusBox">
           <h3>Haritalar Yükleniyor...</h3>
-          <p>Güncel GFS verisi okunuyor.</p>
+          <p>Güncel model verisi okunuyor.</p>
         </div>
       </div>
 
       <div class="shortcut-hint">
         <span>Kısayollar: <strong>← / →</strong> saat değiştir • <strong>Boşluk</strong> oynat/duraklat</span>
-        <span>Kaynak: NOAA GFS 0.25° Açık Veri</span>
+        <span id="sourceLabel">Kaynak: NOAA GFS 0.25° Açık Veri</span>
       </div>
     </section>
   </main>
 
   <script>
     const GUNLER = ["Paz", "Pzt", "Sal", "Çar", "Per", "Cum", "Cmt"];
-    const AYLAR = ["Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara"];
+    const KAYNAK = {
+      gfs: "Kaynak: NOAA GFS 0.25° Açık Veri",
+      ecmwf: "Kaynak: ECMWF IFS 0.25° Açık Veri"
+    };
 
     const state = {
-      mode: "gfs",          // "gfs" | "toplam_yagis" | "toplam_kar"
-      bolge: "turkiye",     // "turkiye" | "avrupa_lcc" | "avrupa"
+      model: "gfs",         // "gfs" | "ecmwf"
+      shortcut: null,       // null | "toplam_yagis" | "toplam_kar"
+      bolge: "turkiye",
       param: "z500",
-      sonGfsParam: "z500",
+      sonParam: "z500",
       adimlar: [],
       seciliIndex: 0,
       meta: null,
@@ -584,12 +563,13 @@
     const el = {
       runLabel: document.getElementById("runLabel"),
       updateTime: document.getElementById("updateTime"),
+      sourceLabel: document.getElementById("sourceLabel"),
       hoursList: document.getElementById("hoursList"),
       stepSlider: document.getElementById("stepSlider"),
       stepBadge: document.getElementById("stepBadge"),
       mapImg: document.getElementById("mapImg"),
       statusBox: document.getElementById("statusBox"),
-      gfsParamRow: document.getElementById("gfsParamRow"),
+      modelParamRow: document.getElementById("modelParamRow"),
       intervalRow: document.getElementById("intervalRow"),
       intervalTitle: document.getElementById("intervalTitle"),
       hoverMode: document.getElementById("hoverMode"),
@@ -611,7 +591,7 @@
 
     function haritaYolu(step) {
       const s = String(step).padStart(3, "0");
-      return `./img/gfs/${state.bolge}/${state.param}/${s}.webp?v=${state.cacheKey}`;
+      return `./img/${state.model}/${state.bolge}/${state.param}/${s}.webp?v=${state.cacheKey}`;
     }
 
     function onbellekle(index) {
@@ -654,7 +634,7 @@
         el.statusBox.classList.remove("hidden");
         el.statusBox.innerHTML = `
           <h3>+${step} Saat Haritası Bulunamadı</h3>
-          <p>Bu saat adımı henüz güncelleniyor olabilir. Kısa süre sonra sayfayı yenileyebilirsin.</p>
+          <p>Bu saat adımı henüz güncelleniyor olabilir. Kısa süre içinde otomatik olarak eklenecektir.</p>
         `;
       };
       el.mapImg.src = yol;
@@ -701,36 +681,91 @@
       }
     }
 
-    // Üst menü (GFS / Toplam Yağış / Toplam Kar)
-    document.querySelectorAll(".nav-btn[data-mode]").forEach((btn) => {
+    function ustMenuyuGuncelle() {
+      document.querySelectorAll(".nav-btn[data-model]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.model === state.model);
+      });
+      document.querySelectorAll(".nav-btn[data-shortcut]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.shortcut === state.shortcut);
+      });
+      el.sourceLabel.textContent = KAYNAK[state.model];
+    }
+
+    async function modelYukle(sessiz = false) {
+      try {
+        const res = await fetch(`./data/${state.model}_meta.json?t=${Date.now()}`);
+        if (!res.ok) throw new Error("Veri yok");
+        const meta = await res.json();
+
+        const degisti = !state.meta ||
+          state.meta.model !== meta.model ||
+          state.meta.run_iso !== meta.run_iso ||
+          (meta.adimlar || []).length !== state.adimlar.length;
+
+        if (sessiz && !degisti) return;
+
+        const oncekiStep = state.adimlar[state.seciliIndex];
+        state.meta = meta;
+        state.adimlar = meta.adimlar || [];
+        state.cacheKey = encodeURIComponent((meta.run_iso || "") + "_" + state.adimlar.length);
+
+        const sonSaat = state.adimlar.length ? state.adimlar[state.adimlar.length - 1] : 0;
+        const durumEk = sonSaat < 192 ? ` (+${sonSaat}s)` : "";
+        el.runLabel.textContent = `${state.model.toUpperCase()} • ${meta.run_etiket}${durumEk}`;
+        el.updateTime.textContent = `Son güncelleme: ${meta.guncellenme_tsi}`;
+
+        saatListesiniCiz();
+        const yeniIdx = oncekiStep ? state.adimlar.indexOf(oncekiStep) : 0;
+        haritayiGoster(yeniIdx !== -1 ? yeniIdx : 0);
+      } catch (err) {
+        if (sessiz) return;
+        state.meta = null;
+        state.adimlar = [];
+        el.hoursList.innerHTML = "";
+        el.mapImg.classList.add("hidden");
+        el.statusBox.classList.remove("hidden");
+        el.runLabel.textContent = `${state.model.toUpperCase()} bekleniyor`;
+        el.updateTime.textContent = "";
+        el.statusBox.innerHTML = `
+          <h3>${state.model.toUpperCase()} Haritaları Henüz Üretilmedi</h3>
+          <p>İlk otomatik veya manuel güncelleme çalıştığında haritalar burada görünecektir.</p>
+        `;
+      }
+    }
+
+    // Model seçimi (GFS / ECMWF)
+    document.querySelectorAll(".nav-btn[data-model]").forEach((btn) => {
       btn.addEventListener("click", () => {
         durdur();
-        const mod = btn.dataset.mode;
-        state.mode = mod;
+        state.model = btn.dataset.model;
+        state.shortcut = null;
+        state.param = state.sonParam;
+        el.modelParamRow.classList.remove("hidden");
+        el.intervalRow.classList.add("hidden");
+        document.querySelectorAll(".chip-btn.param").forEach((p) => {
+          p.classList.toggle("active", p.dataset.param === state.param);
+        });
+        ustMenuyuGuncelle();
+        modelYukle(false);
+      });
+    });
 
-        document.querySelectorAll(".nav-btn[data-mode]").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
+    // Toplam Yağış / Toplam Kar kısayolları (aktif model için)
+    document.querySelectorAll(".nav-btn[data-shortcut]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        durdur();
+        const secim = btn.dataset.shortcut;
+        state.shortcut = secim;
+        state.param = secim;
+        el.modelParamRow.classList.add("hidden");
+        el.intervalRow.classList.remove("hidden");
+        el.intervalTitle.textContent = secim === "toplam_kar"
+          ? `${state.model.toUpperCase()} Toplam Kar Aralığı (0s → Seçilen Saat):`
+          : `${state.model.toUpperCase()} Toplam Yağış Aralığı (0s → Seçilen Saat):`;
+        ustMenuyuGuncelle();
 
-        if (mod === "gfs") {
-          state.param = state.sonGfsParam;
-          el.gfsParamRow.classList.remove("hidden");
-          el.intervalRow.classList.add("hidden");
-          document.querySelectorAll(".chip-btn.param").forEach((p) => {
-            p.classList.toggle("active", p.dataset.param === state.param);
-          });
-          haritayiGoster(state.seciliIndex);
-        } else {
-          state.param = mod; // "toplam_yagis" veya "toplam_kar"
-          el.gfsParamRow.classList.add("hidden");
-          el.intervalRow.classList.remove("hidden");
-          el.intervalTitle.textContent = mod === "toplam_kar"
-            ? "Toplam Kar Aralığı (0s → Seçilen Saat):"
-            : "Toplam Yağış Aralığı (0s → Seçilen Saat):";
-
-          // Varsayılan olarak 72. saate (veya mevcut son saate) git
-          const hedef = state.adimlar.indexOf(72);
-          haritayiGoster(hedef !== -1 ? hedef : state.adimlar.length - 1);
-        }
+        const hedef = state.adimlar.indexOf(72);
+        haritayiGoster(hedef !== -1 ? hedef : Math.max(0, state.adimlar.length - 1));
       });
     });
 
@@ -744,25 +779,24 @@
       });
     });
 
-    // GFS parametre seçimi
+    // Parametre seçimi
     document.querySelectorAll(".chip-btn.param").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.param = btn.dataset.param;
-        state.sonGfsParam = state.param;
+        state.sonParam = state.param;
         document.querySelectorAll(".chip-btn.param").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         haritayiGoster(state.seciliIndex);
       });
     });
 
-    // Toplam Yağış / Kar hızlı zaman aralığı butonları
+    // Hızlı zaman aralığı butonları
     document.querySelectorAll(".chip-btn.interval").forEach((btn) => {
       btn.addEventListener("click", () => {
         durdur();
         const hedefSaat = Number(btn.dataset.jump);
         let idx = state.adimlar.indexOf(hedefSaat);
-        if (idx === -1) {
-          // En yakın mevcut adımı bul
+        if (idx === -1 && state.adimlar.length) {
           idx = state.adimlar.reduce((best, s, i) =>
             Math.abs(s - hedefSaat) < Math.abs(state.adimlar[best] - hedefSaat) ? i : best, 0);
         }
@@ -788,30 +822,10 @@
       else if (e.key === " ") { e.preventDefault(); oynatDegistir(); }
     });
 
-    async function baslat() {
-      try {
-        const res = await fetch(`./data/gfs_meta.json?t=${Date.now()}`);
-        if (!res.ok) throw new Error("Henüz veri üretilmemiş.");
-        const meta = await res.json();
-        state.meta = meta;
-        state.adimlar = meta.adimlar || [];
-        state.cacheKey = encodeURIComponent(meta.run_iso || Date.now());
-
-        el.runLabel.textContent = `GFS • ${meta.run_etiket}`;
-        el.updateTime.textContent = `Son güncelleme: ${meta.guncellenme_tsi}`;
-
-        saatListesiniCiz();
-        haritayiGoster(0);
-      } catch (err) {
-        el.runLabel.textContent = "İlk güncelleme bekleniyor";
-        el.statusBox.innerHTML = `
-          <h3>Henüz Harita Üretilmedi</h3>
-          <p>GitHub Actions üzerinden ilk GFS güncellemesi çalıştığında tüm haritalar burada otomatik olarak görünecektir.</p>
-        `;
-      }
-    }
-
-    baslat();
+    ustMenuyuGuncelle();
+    modelYukle(false);
+    // Dalga dalga gelen yeni saatleri 45 saniyede bir sessizce kontrol et
+    setInterval(() => modelYukle(true), 45000);
   </script>
 </body>
 </html>
