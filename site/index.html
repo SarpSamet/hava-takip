@@ -693,7 +693,7 @@
 
     async function modelYukle(sessiz = false) {
       try {
-        const res = await fetch(`./data/${state.model}_meta.json?t=${Date.now()}`);
+        const res = await fetch(`./data/${state.model}_meta.json?t=${Date.now()}`, { cache: "no-store" });
         if (!res.ok) throw new Error("Veri yok");
         const meta = await res.json();
 
@@ -718,7 +718,7 @@
         const yeniIdx = oncekiStep ? state.adimlar.indexOf(oncekiStep) : 0;
         haritayiGoster(yeniIdx !== -1 ? yeniIdx : 0);
       } catch (err) {
-        if (sessiz) return;
+        if (sessiz && state.meta) return;   // veri varken geçici hatayı yut; hiç veri yokken ekranı güncel tut
         state.meta = null;
         state.adimlar = [];
         el.hoursList.innerHTML = "";
@@ -824,8 +824,9 @@
 
     ustMenuyuGuncelle();
     modelYukle(false);
-    // Dalga dalga gelen yeni saatleri 45 saniyede bir sessizce kontrol et
-    setInterval(() => modelYukle(true), 45000);
+        // Dalga dalga gelen yeni saatleri dakikada bir sessizce kontrol et (arka plandaki sekme boşuna istek atmaz)
+    setInterval(() => { if (!document.hidden) modelYukle(true); }, 60000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) modelYukle(true); });
   </script>
 </body>
 </html>
