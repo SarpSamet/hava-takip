@@ -1,13 +1,29 @@
 name: GFS & ECMWF Otomatik Harita Güncelleme
 
+# Mantık: Zamanlayıcı model veri yayınlama saatlerinde birkaç kez "kapıyı çalar".
+# Her seferinde önce hafif bir kontrol (kontrol.py) yapılır; yayında olmayan yeni veri
+# yoksa iş ~15 sn'de biter. Veri varsa harita üretilir ve 'yayin' dalına gönderilir;
+# Cloudflare bu dalı izlediği için siteyi kendisi yeniler.
 on:
   schedule:
-    # GFS 00/06/12/18Z - 4 dalga (TSİ: :45, :00, :15, :30)
-    - cron: "45 3,9,15,21 * * *"
-    - cron: "0,15,30 4,10,16,22 * * *"
-    # ECMWF 00/12Z - 4 dalga (TSİ: 09:05, 09:25, 09:45, 10:10 ve 21:05, 21:25, 21:45, 22:10)
-    - cron: "5,25,45 6,18 * * *"
-    - cron: "10 7,19 * * *"
+    # GFS (00/06/12/18Z). Veri ~+3s30'da başlar, 192 saat ~+4s15'te tamamlanır. (UTC)
+    - cron: "41 3,9,15,21 * * *"
+    - cron: "3,23,43 4,10,16,22 * * *"
+    - cron: "23 5,11,17,23 * * *"
+    # ECMWF (00/12Z). Veri ~+6s30'da topluca açılır. (UTC)
+    - cron: "33,53 6,18 * * *"
+    - cron: "23 7,19 * * *"
+    - cron: "13 8,20 * * *"
+  # main dalına site/kod değişikliği gelince de çalışır (index.html'i yayına alır, eksik veri varsa tamamlar)
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "harita_uret.py"
+      - "kontrol.py"
+      - "yayinla.sh"
+      - "requirements.txt"
+      - ".github/workflows/gfs.yml"
   workflow_dispatch:
     inputs:
       model:
@@ -19,70 +35,115 @@ on:
           - ikisi
           - gfs
           - ecmwf
+      bastan:
+        description: "Mevcut haritaları sil, baştan üret (görünüm değiştirdiysen)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: harita-guncelleme
   cancel-in-progress: false
 
+env:
+  # Actions dakikası azaltmak istersen: "turkiye" (yalnızca Türkiye haritaları)
+  BOLGELER: "turkiye,avrupa_lcc,avrupa"
+
 jobs:
-  harita-uret:
+  guncelle:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 90
 
     steps:
       - name: Ana depoyu indir (main)
         uses: actions/checkout@v4
 
-      - name: Mevcut yayın dalını indir (önceki haritaları koru)
+      - name: Yayın dalını (yayin) hazırla, önceki haritaları koru
         run: |
           cp site/index.html /tmp/index.html
           rm -rf site
-          if git clone --branch yayin --single-branch --depth 1 "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" site; then
-            rm -rf site/.git
+          URL="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          if git clone --branch yayin --single-branch --depth 1 "$URL" site; then
+            echo "yayin dalı indirildi."
           else
-            mkdir -p site
+            mkdir -p site && git -C site init -q -b yayin && git -C site remote add origin "$URL"
           fi
           cp /tmp/index.html site/index.html
 
+      - name: Zamanlayıcıyı canlı tut (public depoda 60 gün hareketsizlikte durmasın)
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow enable gfs.yml --repo "${{ github.repository }}"
+
+      - name: Yeni veri var mı? (hafif kontrol)
+        id: plan
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            case "${{ inputs.model }}" in
+              gfs)   echo "gfs=true"  >> "$GITHUB_OUTPUT"; echo "ecmwf=false" >> "$GITHUB_OUTPUT" ;;
+              ecmwf) echo "gfs=false" >> "$GITHUB_OUTPUT"; echo "ecmwf=true"  >> "$GITHUB_OUTPUT" ;;
+              *)     echo "gfs=true"  >> "$GITHUB_OUTPUT"; echo "ecmwf=true"  >> "$GITHUB_OUTPUT" ;;
+            esac
+            if [ "${{ inputs.bastan }}" = "true" ]; then echo "zorla=1" >> "$GITHUB_OUTPUT"; else echo "zorla=0" >> "$GITHUB_OUTPUT"; fi
+          else
+            python3 kontrol.py
+            echo "zorla=0" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Python kur
+        if: steps.plan.outputs.gfs == 'true' || steps.plan.outputs.ecmwf == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
 
       - name: Kütüphaneleri kur
+        if: steps.plan.outputs.gfs == 'true' || steps.plan.outputs.ecmwf == 'true'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libeccodes0
-          python -m pip install --upgrade pip -q
-          pip install -q requests numpy scipy pillow matplotlib cartopy eccodes
+          python -m pip install -q -r requirements.txt
 
       - name: Harita sınırlarını önbellekte tut
+        if: steps.plan.outputs.gfs == 'true' || steps.plan.outputs.ecmwf == 'true'
         uses: actions/cache@v4
         with:
           path: ~/.local/share/cartopy
           key: cartopy-shapefiles-v1
 
-      - name: Haritaları üret
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            MODEL="${{ inputs.model }}"
-          elif [[ "${{ github.event.schedule }}" == *"6,18"* || "${{ github.event.schedule }}" == *"7,19"* ]]; then
-            MODEL="ecmwf"
-          else
-            MODEL="gfs"
-          fi
-          echo "Çalıştırılacak model: $MODEL"
-          python harita_uret.py --model "$MODEL"
+      - name: GFS haritalarını üret
+        id: gfs
+        if: steps.plan.outputs.gfs == 'true'
+        continue-on-error: true
+        env:
+          ZORLA: ${{ steps.plan.outputs.zorla }}
+        run: python harita_uret.py --model gfs
 
-      - name: Haritaları yayın dalına (yayin) gönder
+      - name: GFS'i yayınla
+        if: steps.plan.outputs.gfs == 'true'
+        run: bash yayinla.sh
+
+      - name: ECMWF haritalarını üret
+        id: ecmwf
+        if: steps.plan.outputs.ecmwf == 'true'
+        continue-on-error: true
+        env:
+          ZORLA: ${{ steps.plan.outputs.zorla }}
+        run: python harita_uret.py --model ecmwf
+
+      - name: ECMWF'i yayınla (ve index.html değiştiyse onu da)
+        if: always() && steps.plan.outcome == 'success'
+        run: bash yayinla.sh
+
+      - name: Hata varsa işi kırmızı göster
+        if: steps.gfs.outcome == 'failure' || steps.ecmwf.outcome == 'failure'
         run: |
-          cd site
-          git init -b yayin
-          git config user.name "HavaTakip Bot"
-          git config user.email "actions@github.com"
-          git add .
-          git commit -m "Otomatik harita güncelleme"
-          git push --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" yayin
+          echo "Bir model üretilirken hata oldu (yukarıdaki adımların günlüğüne bak)."
+          exit 1
