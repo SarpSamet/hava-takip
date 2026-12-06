@@ -242,17 +242,21 @@ def gfs_adim_indir(oturum, run_dt, step):
 
 
 # --- ECMWF 0.25° VERİ İNDİRME ---
-def _ecmwf_index_hazir_mi(oturum, kok, aday, step):
+def _ecmwf_aday_kontrol(oturum, kok, aday):
     t = aday.strftime("%Y%m%d")
     h = aday.strftime("%H")
-    url = f"{kok}/{t}/{h}z/ifs/0p25/oper/{t}{h}0000-{step}h-oper-fc.index"
-    try:
-        r = oturum.get(url, stream=True, timeout=15)
-        ok = r.status_code == 200
-        r.close()
-        return ok
-    except requests.RequestException:
-        return False
+    aday_adimlar = (6, 0, 12)
+    for adim in aday_adimlar:
+        url = f"{kok}/{t}/{h}z/ifs/0p25/oper/{t}{h}0000-{adim}h-oper-fc.index"
+        try:
+            r = oturum.get(url, stream=True, timeout=15)
+            ok = r.status_code == 200
+            r.close()
+            if ok:
+                return True, url
+        except requests.RequestException:
+            pass
+    return False, None
 
 
 def en_son_ecmwf_calistirmasini_bul(oturum):
@@ -261,10 +265,13 @@ def en_son_ecmwf_calistirmasini_bul(oturum):
     simdi = datetime.now(timezone.utc)
     en_yakin_saat = (simdi.hour // 12) * 12
     aday = simdi.replace(hour=en_yakin_saat, minute=0, second=0, microsecond=0)
+
     for _ in range(6):
         for kok in ECMWF_KAYNAKLAR:
-            if _ecmwf_index_hazir_mi(oturum, kok, aday, 6) or _ecmwf_index_hazir_mi(oturum, kok, aday, 0):
+            bulundu, eslesen_url = _ecmwf_aday_kontrol(oturum, kok, aday)
+            if bulundu:
                 ECMWF_KOK = kok
+                print(f"[ECMWF] Eşleşen kaynak: {eslesen_url}")
                 return aday
         aday -= timedelta(hours=12)
     raise RuntimeError("Güncel ECMWF verisi bulunamadı.")
