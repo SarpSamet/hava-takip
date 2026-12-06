@@ -1,15 +1,16 @@
-import io
 import os
+import sys
 import json
 import time
 import tempfile
 from datetime import datetime, timedelta, timezone
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import requests
 import numpy as np
 from scipy.ndimage import gaussian_filter
 from PIL import Image
+from shapely.geometry import box
 import eccodes
 
 import matplotlib
@@ -19,13 +20,14 @@ import matplotlib.colors as mcolors
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
 
+sys.stdout.reconfigure(line_buffering=True)
 eccodes.codes_grib_multi_support_on()
 
 # --- AYARLAR ---
-ADIMLAR = list(range(6, 121, 6))  # İlk deneme için 6h - 120h (bitince 193 yapabilirsin)
+ADIMLAR = list(range(6, 193, 6))  # 6h - 192h (6 saatlik adımlar, 32 harita)
 CIKTI_KOK = "site"
 AWS_KOK = "https://noaa-gfs-bdp-pds.s3.amazonaws.com"
-DPI_AYAR = 95
+DPI_AYAR = 100
 
 AYLAR = {
     1: "Oca", 2: "Şub", 3: "Mar", 4: "Nis", 5: "May", 6: "Haz",
@@ -49,10 +51,13 @@ TR_SEHIRLER = [
 # Küresel GFS 0.25° koordinatları (-90..90, -180..179.75)
 GLOBAL_LATS = np.linspace(-90.0, 90.0, 721, dtype=np.float32)
 GLOBAL_LONS = np.linspace(-180.0, 179.75, 1440, dtype=np.float32)
-EU_LAT_MASK = (GLOBAL_LATS >= 22.0) & (GLOBAL_LATS <= 75.0)
-EU_LON_MASK = (GLOBAL_LONS >= -55.0) & (GLOBAL_LONS <= 55.0)
+EU_LAT_MASK = (GLOBAL_LATS >= 20.0) & (GLOBAL_LATS <= 78.0)
+EU_LON_MASK = (GLOBAL_LONS >= -60.0) & (GLOBAL_LONS <= 70.0)
 EU_LATS = GLOBAL_LATS[EU_LAT_MASK]
 EU_LONS = GLOBAL_LONS[EU_LON_MASK]
+
+# Önbellek: Bölge projeksiyonları ve kırpılmış sınırlar (tek seferde hazırlanır)
+BOLGE_CACHE = {}
 
 
 def en_son_gfs_calistirmasini_bul(oturum):
@@ -129,7 +134,7 @@ def grib_oku(ham_veri, hedef_param_no=None):
 
 
 def adim_verisi_indir(oturum, run_dt, step):
-    """Tek bir tahmin saati için yalnızca gerekli 10 parametreyi parça parça indirir."""
+    """Tek bir tahmin saati için yalnızca gerekli 10 parametreyi indirir."""
     tarih_str = run_dt.strftime("%Y%m%d")
     saat_str = run_dt.strftime("%H")
     grib_url = f"{AWS_KOK}/gfs.{tarih_str}/{saat_str}/atmos/gfs.t{saat_str}z.pgrb2.0p25.f{step:03d}"
@@ -181,7 +186,7 @@ def adim_verisi_indir(oturum, run_dt, step):
             if arr is not None:
                 veriler[anahtar] = arr
 
-    if "z500" not in veriler or "t850" not in veriler:
+    if not all(k in veriler for k in ("z500", "prmsl", "t2m", "t850", "t500")):
         return None
 
     veriler["z500"] = veriler["z500"] / 10.0
@@ -189,8 +194,16 @@ def adim_verisi_indir(oturum, run_dt, step):
     veriler["t2m"] = veriler["t2m"] - 273.15
     veriler["t850"] = veriler["t850"] - 273.15
     veriler["t500"] = veriler["t500"] - 273.15
-    veriler["snod"] = np.clip(np.nan_to_num(veriler.get("snod", 0.0), nan=0.0) * 100.0, 0, 500)
-    veriler["apcp6"] = np.clip(np.nan_to_num(veriler.get("apcp6", 0.0), nan=0.0), 0, 500)
+
+    if "snod" in veriler:
+        veriler["snod"] = np.clip(np.nan_to_num(veriler["snod"], nan=0.0) * 100.0, 0, 500)
+    else:
+        veriler["snod"] = np.zeros_like(veriler["t2m"])
+
+    if "apcp6" in veriler:
+        veriler["apcp6"] = np.clip(np.nan_to_num(veriler["apcp6"], nan=0.0), 0, 500)
+    else:
+        veriler["apcp6"] = np.zeros_like(veriler["t2m"])
 
     if "csnow" in veriler:
         veriler["snow_mask"] = np.clip(np.nan_to_num(veriler["csnow"], nan=0.0), 0, 1)
@@ -200,11 +213,130 @@ def adim_verisi_indir(oturum, run_dt, step):
     if "u10" in veriler and "v10" in veriler:
         veriler["wspd10"] = np.hypot(veriler["u10"], veriler["v10"]) * 3.6
     else:
+        veriler["u10"] = np.zeros_like(veriler["t2m"])
+        veriler["v10"] = np.zeros_like(veriler["t2m"])
         veriler["wspd10"] = np.zeros_like(veriler["t2m"])
 
     return veriler
 
 
+def katman_hazirla(feature, minx, miny, maxx, maxy, proj, is_pc=False):
+    """Harita sınırlarını bölge kutusuna kırpar ve bir kez projeksiyona çevirir."""
+    kutu = box(minx, miny, maxx, maxy)
+    sonuc = []
+    for g in feature.geometries():
+        if g is None or g.is_empty:
+            continue
+        gb = g.bounds
+        if gb[2] < minx or gb[0] > maxx or gb[3] < miny or gb[1] > maxy:
+            continue
+        try:
+            kesilmis = g.intersection(kutu)
+        except Exception:
+            try:
+                kesilmis = g.buffer(0).intersection(kutu)
+            except Exception:
+                continue
+        if kesilmis.is_empty:
+            continue
+        if is_pc:
+            sonuc.append(kesilmis)
+        else:
+            try:
+                pg = proj.project_geometry(kesilmis, ccrs.PlateCarree())
+                if not pg.is_empty:
+                    sonuc.append(pg)
+            except Exception:
+                continue
+    return sonuc
+
+
+def bolgeleri_hazirla():
+    """Tüm bölgelerin projeksiyon ızgaralarını ve kırpılmış harita sınırlarını 1 kez hazırlar."""
+    print("Harita sınırları ve projeksiyonlar hazırlanıyor...")
+    t0 = time.time()
+
+    ayarlar = {
+        "turkiye": {
+            "proj": ccrs.LambertConformal(central_longitude=35.2, central_latitude=39.2, standard_parallels=(36.0, 42.0)),
+            "extent": [24.8, 45.8, 35.0, 42.8],
+            "kutu": (21.5, 32.5, 49.0, 45.5),
+            "boyut": (10.5, 6.8),
+            "olcek": "10m",
+            "is_pc": False,
+        },
+        "avrupa_lcc": {
+            "proj": ccrs.LambertConformal(central_longitude=12.0, central_latitude=52.0, standard_parallels=(38.0, 62.0)),
+            "extent": [-26, 48, 29, 69],
+            "kutu": (-58.0, 20.5, 68.0, 77.5),
+            "boyut": (10.5, 7.5),
+            "olcek": "50m",
+            "is_pc": False,
+        },
+        "avrupa": {
+            "proj": ccrs.PlateCarree(),
+            "extent": [-46, 48, 28, 72],
+            "kutu": (-48.0, 26.0, 50.0, 74.0),
+            "boyut": (10.5, 7.0),
+            "olcek": "50m",
+            "is_pc": True,
+        },
+    }
+
+    for kod, a in ayarlar.items():
+        proj = a["proj"]
+        minx, miny, maxx, maxy = a["kutu"]
+        olcek = a["olcek"]
+
+        if kod == "turkiye":
+            my = (EU_LATS >= 33.0) & (EU_LATS <= 45.0)
+            mx = (EU_LONS >= 22.0) & (EU_LONS <= 48.5)
+            lats, lons = EU_LATS[my], EU_LONS[mx]
+        else:
+            my, mx = None, None
+            lats, lons = EU_LATS, EU_LONS
+
+        lon2d, lat2d = np.meshgrid(lons, lats)
+        if a["is_pc"]:
+            X, Y = lon2d, lat2d
+        else:
+            pts = proj.transform_points(ccrs.PlateCarree(), lon2d, lat2d)
+            X, Y = pts[:, :, 0], pts[:, :, 1]
+
+        b = {
+            "proj": proj,
+            "extent": a["extent"],
+            "boyut": a["boyut"],
+            "my": my,
+            "mx": mx,
+            "lats": lats,
+            "lons": lons,
+            "X": X,
+            "Y": Y,
+            "coast": katman_hazirla(cfeature.COASTLINE.with_scale(olcek), minx, miny, maxx, maxy, proj, a["is_pc"]),
+            "borders": katman_hazirla(cfeature.BORDERS.with_scale(olcek), minx, miny, maxx, maxy, proj, a["is_pc"]),
+            "land": katman_hazirla(cfeature.LAND.with_scale(olcek), minx, miny, maxx, maxy, proj, a["is_pc"]),
+            "lakes": [],
+            "iller": [],
+            "sehir_xy": [],
+        }
+
+        if kod == "turkiye":
+            b["lakes"] = katman_hazirla(cfeature.LAKES.with_scale("10m"), minx, miny, maxx, maxy, proj, False)
+            il_feat = cfeature.NaturalEarthFeature("cultural", "admin_1_states_provinces_lines", "10m", facecolor="none")
+            b["iller"] = katman_hazirla(il_feat, minx, miny, maxx, maxy, proj, False)
+            for lat, lon in TR_SEHIRLER:
+                iy = int(np.argmin(np.abs(lats - lat)))
+                ix = int(np.argmin(np.abs(lons - lon)))
+                cx, cy = proj.transform_point(lon, lat, ccrs.PlateCarree())
+                b["sehir_xy"].append((cx, cy, iy, ix))
+
+        BOLGE_CACHE[kod] = b
+
+    print(f"Harita altyapısı {time.time() - t0:.1f} saniyede hazırlandı.")
+
+
+# --- RENK SKALALARI ---
 def skala_olustur(seviyeler, renkler, under=None, over=None):
     cmap = mcolors.ListedColormap(renkler)
     if under:
@@ -239,46 +371,33 @@ def weatherbell_kar_skalasi():
     return ticks, levels, cmap, norm
 
 
-def bolge_ekseni(bolge_kodu):
-    if bolge_kodu == "avrupa":
-        proj = ccrs.PlateCarree()
-        extent = [-46, 48, 28, 72]
-        boyut = (10.5, 7.0)
-    elif bolge_kodu == "avrupa_lcc":
-        proj = ccrs.LambertConformal(central_longitude=12.0, central_latitude=52.0, standard_parallels=(38.0, 62.0))
-        extent = [-26, 48, 29, 69]
-        boyut = (10.5, 7.5)
+def bolge_ekseni(b, deniz_gri=False):
+    fig = plt.figure(figsize=b["boyut"], dpi=DPI_AYAR, facecolor="white")
+    ax = fig.add_axes([0.015, 0.085, 0.97, 0.855], projection=b["proj"])
+    ax.set_extent(b["extent"], crs=ccrs.PlateCarree())
+    if deniz_gri:
+        ax.set_facecolor("#b8bcc4")
+        ax.add_geometries(b["land"], crs=b["proj"], facecolor="#ffffff", edgecolor="none", zorder=1)
     else:
-        proj = ccrs.LambertConformal(central_longitude=35.2, central_latitude=39.2, standard_parallels=(36.0, 42.0))
-        extent = [24.8, 45.8, 35.0, 42.8]
-        boyut = (10.5, 6.8)
-
-    fig = plt.figure(figsize=boyut, dpi=DPI_AYAR, facecolor="white")
-    ax = fig.add_axes([0.015, 0.085, 0.97, 0.855], projection=proj)
-    ax.set_extent(extent, crs=ccrs.PlateCarree())
+        ax.set_facecolor("white")
     return fig, ax
 
 
-def sinirlari_ekle(ax, bolge_kodu, deniz_gri=False):
-    olcek = "10m" if bolge_kodu == "turkiye" else "50m"
-    if deniz_gri:
-        ax.add_feature(cfeature.OCEAN.with_scale(olcek), facecolor="#b8bcc4", zorder=1)
-        ax.add_feature(cfeature.LAND.with_scale(olcek), facecolor="#ffffff", zorder=1)
-    ax.add_feature(cfeature.COASTLINE.with_scale(olcek), linewidth=0.75, edgecolor="#111111", zorder=6)
-    ax.add_feature(cfeature.BORDERS.with_scale(olcek), linewidth=0.85, edgecolor="#111111", zorder=7)
-    if bolge_kodu == "turkiye":
-        ax.add_feature(cfeature.LAKES.with_scale("10m"), facecolor="none", edgecolor="#333333", linewidth=0.45, zorder=6)
-        iller = cfeature.NaturalEarthFeature("cultural", "admin_1_states_provinces_lines", "10m", facecolor="none")
-        ax.add_feature(iller, linewidth=0.38, edgecolor="#333333", zorder=6)
+def sinirlari_ekle(ax, b):
+    proj = b["proj"]
+    if b["lakes"]:
+        ax.add_geometries(b["lakes"], crs=proj, facecolor="none", edgecolor="#333333", linewidth=0.45, zorder=6)
+    if b["iller"]:
+        ax.add_geometries(b["iller"], crs=proj, facecolor="none", edgecolor="#333333", linewidth=0.38, zorder=6)
+    ax.add_geometries(b["coast"], crs=proj, facecolor="none", edgecolor="#111111", linewidth=0.75, zorder=6)
+    ax.add_geometries(b["borders"], crs=proj, facecolor="none", edgecolor="#111111", linewidth=0.85, zorder=7)
     for sp in ax.spines.values():
         sp.set_edgecolor("#222222")
         sp.set_linewidth(0.9)
 
 
-def sehir_degeri_yaz(ax, lons, lats, veri, esik=None, tam_sayi=False):
-    for lat, lon in TR_SEHIRLER:
-        iy = int(np.argmin(np.abs(lats - lat)))
-        ix = int(np.argmin(np.abs(lons - lon)))
+def sehir_degeri_yaz(ax, b, veri, esik=None, tam_sayi=False):
+    for cx, cy, iy, ix in b["sehir_xy"]:
         val = float(veri[iy, ix])
         if np.isnan(val):
             continue
@@ -286,17 +405,17 @@ def sehir_degeri_yaz(ax, lons, lats, veri, esik=None, tam_sayi=False):
             continue
         metin = f"{val:.0f}" if tam_sayi else f"{val:.1f}"
         ax.text(
-            lon, lat, metin, transform=ccrs.PlateCarree(),
+            cx, cy, metin,
             fontsize=7.2, fontweight="bold", color="#111111",
             ha="center", va="center",
-            bbox=dict(boxstyle="round,pad=0.12", facecolor="white", alpha=0.72, edgecolor="none"),
+            bbox=dict(boxstyle="round,pad=0.12", facecolor="white", alpha=0.75, edgecolor="none"),
             zorder=9
         )
 
 
 def baslik_ve_kaydet(fig, harita, ticks, birim_etiket, baslik_sol, baslik_sag, dosya_yolu, extend="neither"):
     fig.text(0.015, 0.955, baslik_sol, fontsize=10.0, fontweight="bold", color="#111111", ha="left", va="bottom")
-    fig.text(0.985, 0.955, baslik_sag, fontsize=9.5, fontweight="semibold", color="#1f2937", ha="right", va="bottom")
+    fig.text(0.985, 0.955, baslik_sag, fontsize=9.5, fontweight="bold", color="#1f2937", ha="right", va="bottom")
 
     cax = fig.add_axes([0.04, 0.032, 0.92, 0.022])
     cbar = fig.colorbar(harita, cax=cax, orientation="horizontal", ticks=ticks, extend=extend)
@@ -306,162 +425,172 @@ def baslik_ve_kaydet(fig, harita, ticks, birim_etiket, baslik_sol, baslik_sag, d
     fig.text(0.5, 0.004, birim_etiket, fontsize=7.8, color="#4b5563", ha="center", va="bottom")
 
     os.makedirs(os.path.dirname(dosya_yolu), exist_ok=True)
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=DPI_AYAR)
+    fig.canvas.draw()
+    rgba = np.asarray(fig.canvas.buffer_rgba())
+    Image.fromarray(rgba, mode="RGBA").convert("RGB").save(dosya_yolu, format="WEBP", quality=78, method=0)
     plt.close(fig)
-    buf.seek(0)
-    Image.open(buf).convert("RGB").save(dosya_yolu, format="WEBP", quality=78, method=2)
 
 
 def adim_haritalarini_ciz(paket):
-    """Tek bir tahmin adımı için seçilen bölgelerde 9 parametreyi çizer."""
+    """Tek bir tahmin adımı için 3 bölge x 9 parametre = 27 haritayı hızla çizer."""
     step, run_iso, veriler, bolge_listesi = paket
+    if not BOLGE_CACHE:
+        bolgeleri_hazirla()
+
     run_dt = datetime.fromisoformat(run_iso)
     valid_tsi = run_dt + timedelta(hours=step + 3)
 
     run_str = f"GFS 0.25° • {run_dt.hour:02d}Z ({run_dt.day} {AYLAR[run_dt.month]} {run_dt.year})"
     valid_str = f"+{step}s | {GUNLER[valid_tsi.weekday()]} {valid_tsi.day} {AYLAR[valid_tsi.month]} {valid_tsi.strftime('%H:%M')} TSİ"
 
-    tr_y = (EU_LATS >= 33.5) & (EU_LATS <= 44.5)
-    tr_x = (EU_LONS >= 22.5) & (EU_LONS <= 48.0)
     wb_ticks, wb_levels, wb_cmap, wb_norm = weatherbell_kar_skalasi()
 
+    # Sabit renk skalaları
+    z_lvl = list(range(492, 605, 4))
+    z_cols = [
+        "#3b0047", "#5c006e", "#82008a", "#5e004f", "#331466", "#1a248f", "#0033cc",
+        "#0055ff", "#0088ff", "#00bfff", "#33e6ff", "#4dffcc", "#33e680", "#33cc33",
+        "#80e619", "#ccff00", "#ffff00", "#ffdd00", "#ffbb00", "#ff9900", "#ff7700",
+        "#ff4400", "#ee1100", "#cc0000", "#990000", "#660000", "#400000", "#260000",
+    ]
+    z_cmap, z_norm = skala_olustur(z_lvl, z_cols, under="#24002b", over="#140000")
+
+    p6_lvl = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 20, 25, 30, 40, 55]
+    p6_cols = ["#cceeff", "#80d4ff", "#33adff", "#0080ff", "#00cc88", "#00b359",
+               "#33cc33", "#80e600", "#cce600", "#e6c300", "#ff9900", "#ff5500"]
+    p6_cmap, p6_norm = skala_olustur(p6_lvl, p6_cols, over="#cc0033")
+
+    pc_lvl = [0.5, 1, 2, 5, 10, 20, 30, 40, 50, 70, 100, 150, 200, 300]
+    pc_cols = ["#ccf2ff", "#80dfff", "#33b5ff", "#0080ff", "#00d98c", "#00b359",
+               "#33cc33", "#8ce600", "#d9e600", "#ffaa00", "#ff6600", "#e62e00", "#a30029"]
+    pc_cmap, pc_norm = skala_olustur(pc_lvl, pc_cols, over="#800080")
+
+    sn_lvl = [0.2, 1, 2, 4, 6, 10, 15, 20, 30, 40, 60, 80, 100, 150, 200]
+    sn_cols = ["#ccf2ff", "#80d4ff", "#1a9cff", "#00cc88", "#33cc33", "#8ce600",
+               "#d9e600", "#ffaa00", "#ff6633", "#e61a00", "#990026", "#800080", "#cc00cc", "#ff66ff"]
+    sn_cmap, sn_norm = skala_olustur(sn_lvl, sn_cols, over="#cccccc")
+
+    w_lvl = [10, 20, 30, 40, 50, 60, 70, 85, 100, 120]
+    w_cols = ["#ccf2ff", "#80d4ff", "#33adff", "#00cc88", "#66e600",
+              "#e6e600", "#ff9900", "#ff3300", "#cc0066"]
+    w_cmap, w_norm = skala_olustur(w_lvl, w_cols, over="#660099")
+
+    t8_lvl = list(range(-24, 30, 2))
+    t8_cmap = plt.get_cmap("turbo", len(t8_lvl) - 1)
+    t8_norm = mcolors.BoundaryNorm(t8_lvl, t8_cmap.N)
+
+    t5_lvl = list(range(-46, -4, 2))
+    t5_cmap = plt.get_cmap("nipy_spectral", len(t5_lvl) - 1)
+    t5_norm = mcolors.BoundaryNorm(t5_lvl, t5_cmap.N)
+
+    t2_lvl = list(range(-20, 42, 2))
+    t2_cmap = plt.get_cmap("turbo", len(t2_lvl) - 1)
+    t2_norm = mcolors.BoundaryNorm(t2_lvl, t2_cmap.N)
+
     for bolge in bolge_listesi:
-        if bolge == "turkiye":
-            lats, lons = EU_LATS[tr_y], EU_LONS[tr_x]
-            dilim = lambda k: veriler[k][np.ix_(tr_y, tr_x)]
+        b = BOLGE_CACHE[bolge]
+        X, Y = b["X"], b["Y"]
+        lats, lons = b["lats"], b["lons"]
+        if b["my"] is not None:
+            dilim = lambda k: veriler[k][np.ix_(b["my"], b["mx"])]
         else:
-            lats, lons = EU_LATS, EU_LONS
             dilim = lambda k: veriler[k]
 
         cikti = lambda p: os.path.join(CIKTI_KOK, "img", "gfs", bolge, p, f"{step:03d}.webp")
 
         # 1. 500 hPa Jeopotansiyel & Yer Basıncı
-        fig, ax = bolge_ekseni(bolge)
-        z_lvl = list(range(492, 605, 4))
-        z_cols = [
-            "#3b0047", "#5c006e", "#82008a", "#5e004f", "#331466", "#1a248f", "#0033cc",
-            "#0055ff", "#0088ff", "#00bfff", "#33e6ff", "#4dffcc", "#33e680", "#33cc33",
-            "#80e619", "#ccff00", "#ffff00", "#ffdd00", "#ffbb00", "#ff9900", "#ff7700",
-            "#ff4400", "#ee1100", "#cc0000", "#990000", "#660000", "#400000", "#260000",
-        ]
-        cmap, norm = skala_olustur(z_lvl, z_cols, under="#24002b", over="#140000")
-        h = ax.contourf(lons, lats, dilim("z500"), levels=z_lvl, cmap=cmap, norm=norm, extend="both", transform=ccrs.PlateCarree(), zorder=2)
+        fig, ax = bolge_ekseni(b)
+        h = ax.contourf(X, Y, dilim("z500"), levels=z_lvl, cmap=z_cmap, norm=z_norm, extend="both", zorder=2)
         pr_smooth = gaussian_filter(dilim("prmsl"), sigma=1.4)
-        cs = ax.contour(lons, lats, pr_smooth, levels=range(940, 1065, 5), colors="white", linewidths=1.1, transform=ccrs.PlateCarree(), zorder=5)
+        cs = ax.contour(X, Y, pr_smooth, levels=range(940, 1065, 5), colors="white", linewidths=1.1, zorder=5)
         try:
             ax.clabel(cs, inline=True, fontsize=7.2, fmt="%d", colors="white")
         except Exception:
             pass
-        sinirlari_ekle(ax, bolge)
+        sinirlari_ekle(ax, b)
         baslik_ve_kaydet(fig, h, list(range(492, 605, 8)), "500 hPa Jeopotansiyel (dam) & Yer Basıncı (hPa)",
                          f"{run_str} — 500 hPa & Basınç", valid_str, cikti("z500"), extend="both")
 
         # 2. 850 hPa Sıcaklık
-        fig, ax = bolge_ekseni(bolge)
-        t8_lvl = list(range(-24, 30, 2))
-        cmap = plt.get_cmap("turbo", len(t8_lvl) - 1)
-        norm = mcolors.BoundaryNorm(t8_lvl, cmap.N)
+        fig, ax = bolge_ekseni(b)
         t8 = dilim("t850")
-        h = ax.contourf(lons, lats, t8, levels=t8_lvl, cmap=cmap, norm=norm, extend="both", transform=ccrs.PlateCarree(), zorder=2)
-        ax.contour(lons, lats, t8, levels=[0], colors="white", linewidths=1.7, transform=ccrs.PlateCarree(), zorder=5)
-        ax.contour(lons, lats, t8, levels=[-12, -8, -4, 4, 8, 12, 16, 20], colors="#111111", linewidths=0.5, alpha=0.55, transform=ccrs.PlateCarree(), zorder=4)
+        h = ax.contourf(X, Y, t8, levels=t8_lvl, cmap=t8_cmap, norm=t8_norm, extend="both", zorder=2)
+        ax.contour(X, Y, t8, levels=[0], colors="white", linewidths=1.7, zorder=5)
+        ax.contour(X, Y, t8, levels=[-12, -8, -4, 4, 8, 12, 16, 20], colors="#111111", linewidths=0.5, alpha=0.55, zorder=4)
         if bolge == "turkiye":
-            sehir_degeri_yaz(ax, lons, lats, t8, tam_sayi=True)
-        sinirlari_ekle(ax, bolge)
+            sehir_degeri_yaz(ax, b, t8, tam_sayi=True)
+        sinirlari_ekle(ax, b)
         baslik_ve_kaydet(fig, h, list(range(-24, 30, 4)), "850 hPa Sıcaklık (°C) — Beyaz çizgi: 0°C",
                          f"{run_str} — 850 hPa Sıcaklık", valid_str, cikti("t850"), extend="both")
 
         # 3. 500 hPa Sıcaklık
-        fig, ax = bolge_ekseni(bolge)
-        t5_lvl = list(range(-46, -4, 2))
-        cmap = plt.get_cmap("nipy_spectral", len(t5_lvl) - 1)
-        norm = mcolors.BoundaryNorm(t5_lvl, cmap.N)
+        fig, ax = bolge_ekseni(b)
         t5 = dilim("t500")
-        h = ax.contourf(lons, lats, t5, levels=t5_lvl, cmap=cmap, norm=norm, extend="both", transform=ccrs.PlateCarree(), zorder=2)
-        ax.contour(lons, lats, t5, levels=[-40, -35, -30, -25, -20, -15], colors="white", linewidths=0.8, alpha=0.8, transform=ccrs.PlateCarree(), zorder=4)
-        sinirlari_ekle(ax, bolge)
+        h = ax.contourf(X, Y, t5, levels=t5_lvl, cmap=t5_cmap, norm=t5_norm, extend="both", zorder=2)
+        ax.contour(X, Y, t5, levels=[-40, -35, -30, -25, -20, -15], colors="white", linewidths=0.8, alpha=0.8, zorder=4)
+        sinirlari_ekle(ax, b)
         baslik_ve_kaydet(fig, h, list(range(-46, -4, 4)), "500 hPa Sıcaklık (°C)",
                          f"{run_str} — 500 hPa Sıcaklık", valid_str, cikti("t500"), extend="both")
 
         # 4. 2m Sıcaklık
-        fig, ax = bolge_ekseni(bolge)
-        t2_lvl = list(range(-20, 42, 2))
-        cmap = plt.get_cmap("turbo", len(t2_lvl) - 1)
-        norm = mcolors.BoundaryNorm(t2_lvl, cmap.N)
+        fig, ax = bolge_ekseni(b)
         t2 = dilim("t2m")
-        h = ax.contourf(lons, lats, t2, levels=t2_lvl, cmap=cmap, norm=norm, extend="both", transform=ccrs.PlateCarree(), zorder=2)
-        ax.contour(lons, lats, t2, levels=[0], colors="white", linewidths=1.5, transform=ccrs.PlateCarree(), zorder=5)
+        h = ax.contourf(X, Y, t2, levels=t2_lvl, cmap=t2_cmap, norm=t2_norm, extend="both", zorder=2)
+        ax.contour(X, Y, t2, levels=[0], colors="white", linewidths=1.5, zorder=5)
         if bolge == "turkiye":
-            sehir_degeri_yaz(ax, lons, lats, t2, tam_sayi=True)
-        sinirlari_ekle(ax, bolge)
+            sehir_degeri_yaz(ax, b, t2, tam_sayi=True)
+        sinirlari_ekle(ax, b)
         baslik_ve_kaydet(fig, h, list(range(-20, 42, 4)), "2m Yer Sıcaklığı (°C) — Beyaz çizgi: 0°C",
                          f"{run_str} — 2m Sıcaklık", valid_str, cikti("t2m"), extend="both")
 
         # 5. 6 Saatlik Yağış + Kar Riski
-        fig, ax = bolge_ekseni(bolge)
-        p6_lvl = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 20, 25, 30, 40, 55]
-        p6_cols = ["#cceeff", "#80d4ff", "#33adff", "#0080ff", "#00cc88", "#00b359",
-                   "#33cc33", "#80e600", "#cce600", "#e6c300", "#ff9900", "#ff5500"]
-        cmap, norm = skala_olustur(p6_lvl, p6_cols, over="#cc0033")
+        fig, ax = bolge_ekseni(b)
         ap6 = dilim("apcp6")
         sm = dilim("snow_mask")
-        h = ax.contourf(lons, lats, ap6, levels=p6_lvl, cmap=cmap, norm=norm, extend="max", transform=ccrs.PlateCarree(), zorder=2)
+        h = ax.contourf(X, Y, ap6, levels=p6_lvl, cmap=p6_cmap, norm=p6_norm, extend="max", zorder=2)
         kar_risk = ((ap6 >= 0.2) & (sm >= 0.5)).astype(np.float32)
         if np.any(kar_risk > 0.5):
             plt.rcParams["hatch.color"] = "white"
             plt.rcParams["hatch.linewidth"] = 0.85
-            ax.contourf(lons, lats, kar_risk, levels=[0.5, 1.5], colors="none", hatches=["////"], transform=ccrs.PlateCarree(), zorder=4)
-        sinirlari_ekle(ax, bolge)
+            ax.contourf(X, Y, kar_risk, levels=[0.5, 1.5], colors="none", hatches=["////"], zorder=4)
+        sinirlari_ekle(ax, b)
         baslik_ve_kaydet(fig, h, p6_lvl, "6 Saatlik Yağış (mm) • Beyaz tarama: Kar riski",
                          f"{run_str} — 6 Saatlik Yağış & Kar Riski", valid_str, cikti("yagis_6s"), extend="max")
 
         # 6. Toplam Yağış
-        fig, ax = bolge_ekseni(bolge)
-        pc_lvl = [0.5, 1, 2, 5, 10, 20, 30, 40, 50, 70, 100, 150, 200, 300]
-        pc_cols = ["#ccf2ff", "#80dfff", "#33b5ff", "#0080ff", "#00d98c", "#00b359",
-                   "#33cc33", "#8ce600", "#d9e600", "#ffaa00", "#ff6600", "#e62e00", "#a30029"]
-        cmap, norm = skala_olustur(pc_lvl, pc_cols, over="#800080")
+        fig, ax = bolge_ekseni(b)
         tot_p = dilim("toplam_yagis")
-        h = ax.contourf(lons, lats, tot_p, levels=pc_lvl, cmap=cmap, norm=norm, extend="max", transform=ccrs.PlateCarree(), zorder=2)
+        h = ax.contourf(X, Y, tot_p, levels=pc_lvl, cmap=pc_cmap, norm=pc_norm, extend="max", zorder=2)
         if bolge == "turkiye":
-            sehir_degeri_yaz(ax, lons, lats, tot_p, esik=1.0, tam_sayi=True)
-        sinirlari_ekle(ax, bolge)
+            sehir_degeri_yaz(ax, b, tot_p, esik=1.0, tam_sayi=True)
+        sinirlari_ekle(ax, b)
         baslik_ve_kaydet(fig, h, pc_lvl, "0. Saatten İtibaren Toplam Birikmiş Yağış (mm)",
                          f"{run_str} — Toplam Yağış", valid_str, cikti("toplam_yagis"), extend="max")
 
         # 7. Kar Örtüsü / Kalınlığı
-        fig, ax = bolge_ekseni(bolge)
-        sn_lvl = [0.2, 1, 2, 4, 6, 10, 15, 20, 30, 40, 60, 80, 100, 150, 200]
-        sn_cols = ["#ccf2ff", "#80d4ff", "#1a9cff", "#00cc88", "#33cc33", "#8ce600",
-                   "#d9e600", "#ffaa00", "#ff6633", "#e61a00", "#990026", "#800080", "#cc00cc", "#ff66ff"]
-        cmap, norm = skala_olustur(sn_lvl, sn_cols, over="#cccccc")
+        fig, ax = bolge_ekseni(b, deniz_gri=True)
         snod = dilim("snod")
-        h = ax.contourf(lons, lats, snod, levels=sn_lvl, cmap=cmap, norm=norm, extend="max", transform=ccrs.PlateCarree(), zorder=3)
+        h = ax.contourf(X, Y, snod, levels=sn_lvl, cmap=sn_cmap, norm=sn_norm, extend="max", zorder=3)
         if bolge == "turkiye":
-            sehir_degeri_yaz(ax, lons, lats, snod, esik=0.5, tam_sayi=False)
-        sinirlari_ekle(ax, bolge, deniz_gri=True)
+            sehir_degeri_yaz(ax, b, snod, esik=0.5, tam_sayi=False)
+        sinirlari_ekle(ax, b)
         baslik_ve_kaydet(fig, h, sn_lvl, "Yerdeki Kar Örtüsü / Kalınlığı (cm)",
                          f"{run_str} — Kar Kalınlığı", valid_str, cikti("kar_ortusu"), extend="max")
 
         # 8. Toplam Kar Yağışı (10:1)
-        fig, ax = bolge_ekseni(bolge)
+        fig, ax = bolge_ekseni(b)
         tot_k = dilim("toplam_kar")
-        h = ax.contourf(lons, lats, np.clip(tot_k, 0, 110), levels=wb_levels, cmap=wb_cmap, norm=wb_norm, extend="max", transform=ccrs.PlateCarree(), zorder=2)
+        h = ax.contourf(X, Y, np.clip(tot_k, 0, 110), levels=wb_levels, cmap=wb_cmap, norm=wb_norm, extend="max", zorder=2)
         if bolge == "turkiye":
-            sehir_degeri_yaz(ax, lons, lats, tot_k, esik=0.5, tam_sayi=False)
-        sinirlari_ekle(ax, bolge)
+            sehir_degeri_yaz(ax, b, tot_k, esik=0.5, tam_sayi=False)
+        sinirlari_ekle(ax, b)
         baslik_ve_kaydet(fig, h, wb_ticks, "0. Saatten İtibaren Toplam Kar Yağışı (10:1 Oranı, cm)",
                          f"{run_str} — Toplam Kar (10:1)", valid_str, cikti("toplam_kar"), extend="max")
 
         # 9. 10m Rüzgar
-        fig, ax = bolge_ekseni(bolge)
-        w_lvl = [10, 20, 30, 40, 50, 60, 70, 85, 100, 120]
-        w_cols = ["#ccf2ff", "#80d4ff", "#33adff", "#00cc88", "#66e600",
-                  "#e6e600", "#ff9900", "#ff3300", "#cc0066"]
-        cmap, norm = skala_olustur(w_lvl, w_cols, over="#660099")
+        fig, ax = bolge_ekseni(b)
         wspd = dilim("wspd10")
-        h = ax.contourf(lons, lats, wspd, levels=w_lvl, cmap=cmap, norm=norm, extend="max", transform=ccrs.PlateCarree(), zorder=2)
+        h = ax.contourf(X, Y, wspd, levels=w_lvl, cmap=w_cmap, norm=w_norm, extend="max", zorder=2)
         atlama = 4 if bolge == "turkiye" else 12
         u_d, v_d = dilim("u10")[::atlama, ::atlama], dilim("v10")[::atlama, ::atlama]
         mag = np.hypot(u_d, v_d)
@@ -471,7 +600,7 @@ def adim_haritalarini_ciz(paket):
             transform=ccrs.PlateCarree(), color="#111111", alpha=0.55,
             scale=38 if bolge == "turkiye" else 48, width=0.0022, zorder=5
         )
-        sinirlari_ekle(ax, bolge)
+        sinirlari_ekle(ax, b)
         baslik_ve_kaydet(fig, h, w_lvl, "10m Rüzgar Hızı (km/sa) ve Yönü",
                          f"{run_str} — 10m Rüzgar", valid_str, cikti("ruzgar10m"), extend="max")
 
@@ -479,18 +608,11 @@ def adim_haritalarini_ciz(paket):
 
 
 def main():
+    t_bas = time.time()
     oturum = requests.Session()
     oturum.headers.update({"User-Agent": "HavaTakipBot/1.0"})
 
-    for sc in ("50m", "10m"):
-        list(cfeature.COASTLINE.with_scale(sc).geometries())
-        list(cfeature.BORDERS.with_scale(sc).geometries())
-    list(cfeature.OCEAN.with_scale("50m").geometries())
-    list(cfeature.LAND.with_scale("50m").geometries())
-    list(cfeature.OCEAN.with_scale("10m").geometries())
-    list(cfeature.LAND.with_scale("10m").geometries())
-    list(cfeature.LAKES.with_scale("10m").geometries())
-    list(cfeature.NaturalEarthFeature("cultural", "admin_1_states_provinces_lines", "10m", facecolor="none").geometries())
+    bolgeleri_hazirla()
 
     run_dt = en_son_gfs_calistirmasini_bul(oturum)
     print(f"Aktif GFS güncellemesi: {run_dt.strftime('%Y-%m-%d %HZ')}")
@@ -501,9 +623,9 @@ def main():
     gorevler = []
     basarili_adimlar = []
 
-    with ProcessPoolExecutor(max_workers=2) as havuz:
+    cekirdek = os.cpu_count() or 2
+    with ProcessPoolExecutor(max_workers=cekirdek) as havuz:
         for step in ADIMLAR:
-            print(f"İndiriliyor: +{step}h...")
             v = adim_verisi_indir(oturum, run_dt, step)
             if v is None:
                 print(f"+{step}h henüz hazır değil, atlanıyor.")
@@ -519,10 +641,14 @@ def main():
             v["toplam_yagis"] = birikmis_yagis.copy()
             v["toplam_kar"] = birikmis_kar.copy()
 
+            print(f"İndi ve çizime alındı: +{step}h")
             gorevler.append(havuz.submit(adim_haritalarini_ciz, (step, run_dt.isoformat(), v, bolgeler)))
 
-        for g in gorevler:
-            basarili_adimlar.append(g.result())
+        toplam = len(gorevler)
+        for i, g in enumerate(as_completed(gorevler), 1):
+            st = g.result()
+            basarili_adimlar.append(st)
+            print(f"Çizildi: +{st}h ({i}/{toplam})")
 
     basarili_adimlar.sort()
     simdi_tsi = datetime.now(timezone.utc) + timedelta(hours=3)
@@ -539,7 +665,7 @@ def main():
     with open(meta_yol, "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
 
-    print(f"Tamamlandı! {len(basarili_adimlar)} tahmin adımı üretildi.")
+    print(f"Tamamlandı! {len(basarili_adimlar)} adım toplam {time.time() - t_bas:.1f} saniyede üretildi.")
 
 
 if __name__ == "__main__":
