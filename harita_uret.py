@@ -30,7 +30,15 @@ ADIMLAR = list(range(6, 193, 6))  # 6h - 192h (6 saatlik adımlar, 32 harita)
 CIKTI_KOK = "site"
 GFS_AWS_KOK = "https://noaa-gfs-bdp-pds.s3.amazonaws.com"
 ECMWF_AWS_KOK = "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com"
+ECMWF_GCS_KOK = "https://storage.googleapis.com/ecmwf-open-data"
+ECMWF_KAYNAKLAR = [ECMWF_AWS_KOK, ECMWF_GCS_KOK]  # AWS yanıt vermezse Google yansısı
+ECMWF_KOK = ECMWF_AWS_KOK  # en_son_ecmwf_calistirmasini_bul() gerçek değeri atar
 DPI_AYAR = 100
+
+# Hangi bölgeler üretilsin? (Actions dakikasını azaltmak için BOLGELER="turkiye" yapılabilir)
+TUM_BOLGELER = ["turkiye", "avrupa_lcc", "avrupa"]
+BOLGELER = [b for b in os.environ.get("BOLGELER", ",".join(TUM_BOLGELER)).split(",") if b in TUM_BOLGELER] or TUM_BOLGELER
+ZORLA = os.environ.get("ZORLA") == "1"  # True: mevcut çıktıyı yok say, baştan üret
 
 MODEL_BASLIK = {
     "gfs": "GFS 0.25°",
@@ -88,14 +96,19 @@ def grib_oku(ham_veri, hedef_param_no=None):
                         mv = eccodes.codes_get(gid, "missingValue")
                         vals[vals == mv] = np.nan
 
-                    # Boylam başlangıcını otomatik algıla (0..360 -> -180..180)
+                    # Boylam sırasını GRIB başlığından hesapla (0..360 veya 180..-179.75 fark etmez)
                     lon0 = eccodes.codes_get(gid, "longitudeOfFirstGridPointInDegrees")
-                    if 0.0 <= lon0 < 180.0:
-                        vals = np.roll(vals, ni // 2, axis=1)
+                    di = eccodes.codes_get(gid, "iDirectionIncrementInDegrees")
+                    if eccodes.codes_get(gid, "iScansNegatively") == 1:
+                        di = -di
+                    lonlar = ((lon0 + np.arange(ni) * di + 180.0) % 360.0) - 180.0
+                    sira = np.argsort(lonlar, kind="stable")
+                    vals = vals[:, sira]
 
                     # Enlem yönünü otomatik algıla (90..-90 -> -90..90)
                     lat0 = eccodes.codes_get(gid, "latitudeOfFirstGridPointInDegrees")
-                    if lat0 > 0:
+                    lat1 = eccodes.codes_get(gid, "latitudeOfLastGridPointInDegrees")
+                    if lat0 > lat1:
                         vals = vals[::-1, :]
 
                     return vals[np.ix_(EU_LAT_MASK, EU_LON_MASK)].copy()
@@ -230,20 +243,23 @@ def gfs_adim_indir(oturum, run_dt, step):
 
 # --- ECMWF 0.25° VERİ İNDİRME ---
 def en_son_ecmwf_calistirmasini_bul(oturum):
-    """AWS üzerinde erişilebilir en son ECMWF 00Z/12Z çalıştırmasını bulur."""
+    """Erişilebilen en son ECMWF 00Z/12Z çalıştırmasını bulur (önce AWS, olmazsa Google yansısı)."""
+    global ECMWF_KOK
     simdi = datetime.now(timezone.utc)
     en_yakin_saat = (simdi.hour // 12) * 12
     aday = simdi.replace(hour=en_yakin_saat, minute=0, second=0, microsecond=0)
     for _ in range(6):
         tarih_str = aday.strftime("%Y%m%d")
         saat_str = aday.strftime("%H")
-        test_url = f"{ECMWF_AWS_KOK}/{tarih_str}/{saat_str}z/ifs/0p25/oper/{tarih_str}{saat_str}0000-6h-oper-fc.index"
-        try:
-            r = oturum.head(test_url, timeout=15)
-            if r.status_code == 200:
-                return aday
-        except requests.RequestException:
-            pass
+        for kok in ECMWF_KAYNAKLAR:
+            test_url = f"{kok}/{tarih_str}/{saat_str}z/ifs/0p25/oper/{tarih_str}{saat_str}0000-6h-oper-fc.index"
+            try:
+                r = oturum.head(test_url, timeout=15)
+                if r.status_code == 200:
+                    ECMWF_KOK = kok
+                    return aday
+            except requests.RequestException:
+                pass
         aday -= timedelta(hours=12)
     raise RuntimeError("Güncel ECMWF verisi bulunamadı.")
 
@@ -251,7 +267,7 @@ def en_son_ecmwf_calistirmasini_bul(oturum):
 def ecmwf_adim_indir(oturum, run_dt, step):
     tarih_str = run_dt.strftime("%Y%m%d")
     saat_str = run_dt.strftime("%H")
-    kok = f"{ECMWF_AWS_KOK}/{tarih_str}/{saat_str}z/ifs/0p25/oper/{tarih_str}{saat_str}0000-{step}h-oper-fc"
+    kok = f"{ECMWF_KOK}/{tarih_str}/{saat_str}z/ifs/0p25/oper/{tarih_str}{saat_str}0000-{step}h-oper-fc"
     grib_url = kok + ".grib2"
     idx_url = kok + ".index"
 
@@ -387,6 +403,8 @@ def bolgeleri_hazirla():
     }
 
     for kod, a in ayarlar.items():
+        if kod not in BOLGELER:
+            continue
         proj = a["proj"]
         minx, miny, maxx, maxy = a["kutu"]
         olcek = a["olcek"]
@@ -718,43 +736,60 @@ def model_calistir(model, oturum):
 
     meta_yol = os.path.join(CIKTI_KOK, "data", f"{model}_meta.json")
     durum_yol = os.path.join(CIKTI_KOK, ".state", f"{model}_state.npz")
+    model_img_dir = os.path.join(CIKTI_KOK, "img", model)
     mevcut_adimlar = set()
     birikmis_yagis = None
     birikmis_kar = None
 
     # Aynı çalıştırma devam ediyorsa önceki dalganın durumunu yükle
-    if os.path.exists(meta_yol):
+    eski_meta = None
+    if os.path.exists(meta_yol) and not ZORLA:
         try:
             with open(meta_yol, "r", encoding="utf-8") as f:
                 eski_meta = json.load(f)
-            if eski_meta.get("run_iso") == run_iso:
-                mevcut_adimlar = set(eski_meta.get("adimlar", []))
-                if os.path.exists(durum_yol):
-                    npz = np.load(durum_yol)
-                    birikmis_yagis = npz["yagis"]
-                    birikmis_kar = npz["kar"]
-                print(f"[{model.upper()}] Önceki dalgadan {len(mevcut_adimlar)} adım korunuyor.")
-            else:
-                model_img_dir = os.path.join(CIKTI_KOK, "img", model)
-                if os.path.exists(model_img_dir):
-                    shutil.rmtree(model_img_dir)
-                print(f"[{model.upper()}] Yeni çalıştırma başladı, eski haritalar temizlendi.")
         except Exception:
-            pass
+            eski_meta = None
+
+    if eski_meta and eski_meta.get("run_iso") == run_iso and os.path.exists(durum_yol):
+        try:
+            npz = np.load(durum_yol)
+            birikmis_yagis = npz["yagis"]
+            birikmis_kar = npz["kar"]
+            mevcut_adimlar = set(eski_meta.get("adimlar", []))
+            print(f"[{model.upper()}] Önceki dalgadan {len(mevcut_adimlar)} adım korunuyor.")
+        except Exception:
+            mevcut_adimlar = set()
+            birikmis_yagis = birikmis_kar = None
+
+    if not mevcut_adimlar:
+        # Yeni çalıştırma (ya da durum dosyası bozuk): eski haritaları temizle, baştan üret
+        if os.path.exists(model_img_dir):
+            shutil.rmtree(model_img_dir)
+        for eski in (durum_yol, meta_yol):  # meta de silinir: site "bekleniyor" der, kırık resim göstermez
+            if os.path.exists(eski):
+                os.remove(eski)
+        print(f"[{model.upper()}] Yeni çalıştırma başladı, eski haritalar temizlendi.")
 
     kalan_adimlar = [s for s in ADIMLAR if s not in mevcut_adimlar]
     if not kalan_adimlar:
         print(f"[{model.upper()}] Tüm 192 saat zaten güncel, işlem atlandı.")
         return False
 
-    bolgeler = ["turkiye", "avrupa_lcc", "avrupa"]
+    if not BOLGE_CACHE:
+        bolgeleri_hazirla()  # havuz açılmadan önce: çocuk süreçler (fork) hazır önbelleği devralır
+
+    bolgeler = [b for b in BOLGELER if b in BOLGE_CACHE]
     gorevler = []
     yeni_adimlar = []
 
     cekirdek = os.cpu_count() or 2
     with ProcessPoolExecutor(max_workers=cekirdek) as havuz:
         for step in kalan_adimlar:
-            v = gfs_adim_indir(oturum, run_dt, step) if model == "gfs" else ecmwf_adim_indir(oturum, run_dt, step)
+            try:
+                v = gfs_adim_indir(oturum, run_dt, step) if model == "gfs" else ecmwf_adim_indir(oturum, run_dt, step)
+            except requests.RequestException as hata:
+                print(f"[{model.upper()}] +{step}h indirilirken ağ hatası ({hata.__class__.__name__}), dalga burada bitiyor.")
+                break
             if v is None:
                 print(f"[{model.upper()}] +{step}h henüz hazır değil, bu dalga burada bitiyor.")
                 break
@@ -805,15 +840,15 @@ def model_calistir(model, oturum):
         "adimlar": tum_adimlar,
         "bolgeler": bolgeler,
     }
+
+    # Önce durum, sonra meta yazılır: meta varsa durum da vardır (yarım kalan dalga tutarsızlık yaratmaz)
+    os.makedirs(os.path.dirname(durum_yol), exist_ok=True)
+    np.savez_compressed(durum_yol, yagis=birikmis_yagis, kar=birikmis_kar)
     os.makedirs(os.path.dirname(meta_yol), exist_ok=True)
     with open(meta_yol, "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
 
-    if birikmis_yagis is not None:
-        os.makedirs(os.path.dirname(durum_yol), exist_ok=True)
-        np.savez_compressed(durum_yol, yagis=birikmis_yagis, kar=birikmis_kar)
-
-    print(f"[{model.upper()}] Tamamlandı! +{len(yeni_adimlar)} yeni adım (toplam {len(tum_adimlar)}/32) {time.time() - t_bas:.1f} sn.")
+    print(f"[{model.upper()}] Tamamlandı! +{len(yeni_adimlar)} yeni adım (toplam {len(tum_adimlar)}/{len(ADIMLAR)}) {time.time() - t_bas:.1f} sn.")
     return True
 
 
@@ -823,12 +858,18 @@ def main():
     args = parser.parse_args()
 
     oturum = requests.Session()
-    oturum.headers.update({"User-Agent": "HavaTakipBot/2.0"})
-    bolgeleri_hazirla()
+    oturum.headers.update({"User-Agent": "HavaTakipBot/2.1"})
 
     modeller = ["gfs", "ecmwf"] if args.model == "ikisi" else [args.model]
+    hatali = False
     for m in modeller:
-        model_calistir(m, oturum)
+        try:
+            model_calistir(m, oturum)
+        except Exception as hata:  # bir model patlasa da diğeri denensin
+            hatali = True
+            print(f"[{m.upper()}] HATA: {hata.__class__.__name__}: {hata}")
+    if hatali:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
