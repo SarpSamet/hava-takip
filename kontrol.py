@@ -5,11 +5,13 @@ Hangi model için yayında olmayan YENİ veri var? Cevabı GITHUB_OUTPUT'a yazar
     gfs=true|false
     ecmwf=true|false
 Böylece zamanlanmış çalıştırmaların çoğu, kütüphane kurmadan ~15 saniyede biter
-(Actions dakikası harcanmaz) ve yalnızca gerçekten yeni veri varsa harita üretilir.
+ve yalnızca gerçekten yeni veri varsa harita üretilir.
 """
 import json
 import os
 import sys
+import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
@@ -19,16 +21,29 @@ GFS_KOK = "https://noaa-gfs-bdp-pds.s3.amazonaws.com"
 ECMWF_KAYNAKLAR = [
     "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com",
     "https://storage.googleapis.com/ecmwf-open-data",
+    "https://ai4edataeuwest.blob.core.windows.net/ecmwf",
+    "https://data.ecmwf.int/forecasts",
 ]
 
 
 def var_mi(url):
-    try:
-        istek = urllib.request.Request(url, method="GET", headers={"User-Agent": "HavaTakipBot/2.1"})
-        with urllib.request.urlopen(istek, timeout=15) as yanit:
-            return yanit.status == 200
-    except Exception:
-        return False
+    for deneme in range(3):
+        try:
+            istek = urllib.request.Request(
+                url,
+                method="GET",
+                headers={"User-Agent": "HavaTakipBot/2.2", "Range": "bytes=0-64"},
+            )
+            with urllib.request.urlopen(istek, timeout=15) as yanit:
+                if yanit.status in (200, 206):
+                    return True
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 404):
+                return False
+            time.sleep(1)
+        except Exception:
+            time.sleep(1)
+    return False
 
 
 def gfs_idx(run, step):
@@ -46,7 +61,7 @@ def en_son_gfs():
     aday = simdi.replace(hour=(simdi.hour // 6) * 6, minute=0, second=0, microsecond=0)
     for _ in range(8):
         if var_mi(gfs_idx(aday, 6)):
-            return aday, lambda s, a=aday: gfs_idx(a, s)
+            return aday, lambda s, a=aday: var_mi(gfs_idx(a, s))
         aday -= timedelta(hours=6)
     return None, None
 
@@ -56,9 +71,10 @@ def en_son_ecmwf():
     aday = simdi.replace(hour=(simdi.hour // 12) * 12, minute=0, second=0, microsecond=0)
     for _ in range(6):
         for kok in ECMWF_KAYNAKLAR:
-            for adim in (6, 0, 12):
-                if var_mi(ecmwf_idx(kok, aday, adim)):
-                    return aday, lambda s, a=aday, k=kok: ecmwf_idx(k, a, s)
+            if var_mi(ecmwf_idx(kok, aday, 6)):
+                print(f"[ECMWF] Kaynak bulundu: {kok} ({aday:%Y-%m-%d %HZ})")
+                sirali = [kok] + [k for k in ECMWF_KAYNAKLAR if k != kok]
+                return aday, lambda s, a=aday, ks=sirali: any(var_mi(ecmwf_idx(k, a, s)) for k in ks)
         aday -= timedelta(hours=12)
     return None, None
 
@@ -72,14 +88,13 @@ def yayinlanan_adimlar(model, run_iso):
         return set()
     if meta.get("run_iso") != run_iso:
         return set()
-    # Durum dosyası yoksa devam edilemez; harita üretici baştan başlayacaktır
     if not os.path.exists(os.path.join(SITE, ".state", f"{model}_state.npz")):
         return set()
     return set(meta.get("adimlar", []))
 
 
 def kontrol(model):
-    run, idx_url = en_son_gfs() if model == "gfs" else en_son_ecmwf()
+    run, adim_hazir_mi = en_son_gfs() if model == "gfs" else en_son_ecmwf()
     if run is None:
         print(f"[{model.upper()}] kaynakta çalıştırma bulunamadı -> atla")
         return False
@@ -87,7 +102,7 @@ def kontrol(model):
     if not eksik:
         print(f"[{model.upper()}] {run:%Y-%m-%d %HZ}: 32/32 adım yayında -> atla")
         return False
-    hazir = var_mi(idx_url(eksik[0]))
+    hazir = adim_hazir_mi(eksik[0])
     print(f"[{model.upper()}] {run:%Y-%m-%d %HZ}: {len(ADIMLAR) - len(eksik)}/32 yayında, "
           f"sıradaki +{eksik[0]}s kaynakta {'HAZIR -> üret' if hazir else 'henüz yok -> atla'}")
     return hazir
