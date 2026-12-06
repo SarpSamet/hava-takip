@@ -1,20 +1,15 @@
 name: GFS & ECMWF Otomatik Harita Güncelleme
 
-# Mantık: Zamanlayıcı model veri yayınlama saatlerinde birkaç kez "kapıyı çalar".
-# Her seferinde önce hafif bir kontrol (kontrol.py) yapılır; yayında olmayan yeni veri
-# yoksa iş ~15 sn'de biter. Veri varsa harita üretilir ve 'yayin' dalına gönderilir;
-# Cloudflare bu dalı izlediği için siteyi kendisi yeniler.
 on:
   schedule:
-    # GFS (00/06/12/18Z). Veri ~+3s30'da başlar, 192 saat ~+4s15'te tamamlanır. (UTC)
+    # GFS (00/06/12/18Z) - UTC
     - cron: "41 3,9,15,21 * * *"
     - cron: "3,23,43 4,10,16,22 * * *"
     - cron: "23 5,11,17,23 * * *"
-    # ECMWF (00/12Z). Veri ~+6s30'da topluca açılır. (UTC)
+    # ECMWF (00/12Z) - UTC
     - cron: "33,53 6,18 * * *"
     - cron: "23 7,19 * * *"
     - cron: "13 8,20 * * *"
-  # main dalına site/kod değişikliği gelince de çalışır (index.html'i yayına alır, eksik veri varsa tamamlar)
   push:
     branches: [main]
     paths:
@@ -50,7 +45,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Actions dakikası azaltmak istersen: "turkiye" (yalnızca Türkiye haritaları)
   BOLGELER: "turkiye,avrupa_lcc,avrupa"
 
 jobs:
@@ -74,7 +68,7 @@ jobs:
           fi
           cp /tmp/index.html site/index.html
 
-      - name: Zamanlayıcıyı canlı tut (public depoda 60 gün hareketsizlikte durmasın)
+      - name: Zamanlayıcıyı canlı tut
         if: github.event_name == 'schedule'
         continue-on-error: true
         env:
