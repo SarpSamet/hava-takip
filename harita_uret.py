@@ -290,36 +290,6 @@ def ecmwf_adim_indir(oturum, run_dt, step):
     saat_str = run_dt.strftime("%H")
     kaynak_sirasi = [ECMWF_KOK] + [k for k in ECMWF_KAYNAKLAR if k != ECMWF_KOK]
 
-    r_idx = None
-    grib_url = None
-    for kok in kaynak_sirasi:
-        base = f"{kok}/{tarih_str}/{saat_str}z/ifs/0p25/oper/{tarih_str}{saat_str}0000-{step}h-oper-fc"
-        idx_url = base + ".index"
-        for _ in range(3):
-            try:
-                r = oturum.get(idx_url, timeout=25)
-                if r.status_code == 200:
-                    r_idx = r
-                    grib_url = base + ".grib2"
-                    break
-                if r.status_code in (403, 404):
-                    break
-            except requests.RequestException:
-                pass
-            time.sleep(1)
-        if r_idx is not None:
-            break
-
-    if r_idx is None:
-        return None
-
-    kayitlar = []
-    for satir in r_idx.text.strip().splitlines():
-        try:
-            kayitlar.append(json.loads(satir))
-        except json.JSONDecodeError:
-            continue
-
     hedefler = {
         "z500":  lambda k: k.get("param") == "gh" and str(k.get("levelist")) == "500",
         "prmsl": lambda k: k.get("param") == "msl",
@@ -332,51 +302,82 @@ def ecmwf_adim_indir(oturum, run_dt, step):
         "snod":  lambda k: k.get("param") in ("sd", "sde"),
     }
 
-    veriler = {}
-    for anahtar, kosul in hedefler.items():
-        eslesen = [k for k in kayitlar if kosul(k)]
-        if not eslesen:
-            continue
-        bas = int(eslesen[0]["_offset"])
-        bit = bas + int(eslesen[0]["_length"]) - 1
+    for kok in kaynak_sirasi:
+        base = f"{kok}/{tarih_str}/{saat_str}z/ifs/0p25/oper/{tarih_str}{saat_str}0000-{step}h-oper-fc"
+        idx_url = base + ".index"
+        grib_url = base + ".grib2"
+
+        r_idx = None
         for _ in range(3):
             try:
-                rr = oturum.get(grib_url, headers={"Range": f"bytes={bas}-{bit}"}, timeout=30)
-                if rr.status_code in (200, 206):
-                    arr = grib_oku(rr.content)
-                    if arr is not None:
-                        veriler[anahtar] = arr
+                r = oturum.get(idx_url, timeout=25)
+                if r.status_code == 200:
+                    r_idx = r
+                    break
+                if r.status_code in (403, 404):
                     break
             except requests.RequestException:
+                pass
+            time.sleep(1)
+
+        if r_idx is None:
+            continue
+
+        kayitlar = []
+        for satir in r_idx.text.strip().splitlines():
+            try:
+                kayitlar.append(json.loads(satir))
+            except json.JSONDecodeError:
+                continue
+
+        veriler = {}
+        for anahtar, kosul in hedefler.items():
+            eslesen = [k for k in kayitlar if kosul(k)]
+            if not eslesen:
+                continue
+            bas = int(eslesen[0]["_offset"])
+            bit = bas + int(eslesen[0]["_length"]) - 1
+            for _ in range(3):
+                try:
+                    rr = oturum.get(grib_url, headers={"Range": f"bytes={bas}-{bit}"}, timeout=30)
+                    if rr.status_code in (200, 206):
+                        arr = grib_oku(rr.content)
+                        if arr is not None:
+                            veriler[anahtar] = arr
+                            break
+                except requests.RequestException:
+                    pass
                 time.sleep(1)
 
-    eksik_zorunlu = [k for k in ("z500", "prmsl", "t2m", "t850", "t500") if k not in veriler]
-    if eksik_zorunlu:
-        print(f"[ECMWF] +{step}h eksik parametreler: {', '.join(eksik_zorunlu)} ({grib_url})")
-        return None
+        eksik_zorunlu = [k for k in ("z500", "prmsl", "t2m", "t850", "t500") if k not in veriler]
+        if eksik_zorunlu:
+            print(f"[ECMWF] +{step}h eksik parametreler: {', '.join(eksik_zorunlu)} ({grib_url}) -> sonraki ayna deneniyor")
+            continue
 
-    veriler["z500"] = veriler["z500"] / 10.0
-    veriler["prmsl"] = veriler["prmsl"] / 100.0
-    veriler["t2m"] = veriler["t2m"] - 273.15
-    veriler["t850"] = veriler["t850"] - 273.15
-    veriler["t500"] = veriler["t500"] - 273.15
+        veriler["z500"] = veriler["z500"] / 10.0
+        veriler["prmsl"] = veriler["prmsl"] / 100.0
+        veriler["t2m"] = veriler["t2m"] - 273.15
+        veriler["t850"] = veriler["t850"] - 273.15
+        veriler["t500"] = veriler["t500"] - 273.15
 
-    veriler["tp_cum"] = np.clip(np.nan_to_num(veriler.get("tp", np.zeros_like(veriler["t2m"])), nan=0.0) * 1000.0, 0, 1500)
-    veriler["snow_mask"] = ((veriler["t850"] <= -2.0) & (veriler["t2m"] <= 1.5)).astype(np.float32)
+        veriler["tp_cum"] = np.clip(np.nan_to_num(veriler.get("tp", np.zeros_like(veriler["t2m"])), nan=0.0) * 1000.0, 0, 1500)
+        veriler["snow_mask"] = ((veriler["t850"] <= -2.0) & (veriler["t2m"] <= 1.5)).astype(np.float32)
 
-    if "snod" in veriler:
-        veriler["snod"] = np.clip(np.nan_to_num(veriler["snod"], nan=0.0) * 1000.0, 0, 500)
-    else:
-        veriler["snod"] = None
+        if "snod" in veriler:
+            veriler["snod"] = np.clip(np.nan_to_num(veriler["snod"], nan=0.0) * 1000.0, 0, 500)
+        else:
+            veriler["snod"] = None
 
-    if "u10" in veriler and "v10" in veriler:
-        veriler["wspd10"] = np.hypot(veriler["u10"], veriler["v10"]) * 3.6
-    else:
-        veriler["u10"] = np.zeros_like(veriler["t2m"])
-        veriler["v10"] = np.zeros_like(veriler["t2m"])
-        veriler["wspd10"] = np.zeros_like(veriler["t2m"])
+        if "u10" in veriler and "v10" in veriler:
+            veriler["wspd10"] = np.hypot(veriler["u10"], veriler["v10"]) * 3.6
+        else:
+            veriler["u10"] = np.zeros_like(veriler["t2m"])
+            veriler["v10"] = np.zeros_like(veriler["t2m"])
+            veriler["wspd10"] = np.zeros_like(veriler["t2m"])
 
-    return veriler
+        return veriler
+
+    return None
 
 
 # --- HARİTA ALTYAPISI ---
