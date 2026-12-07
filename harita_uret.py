@@ -19,6 +19,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
+import matplotlib.patheffects as pe
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
 
@@ -35,7 +36,7 @@ ECMWF_AZURE_KOK = "https://ai4edataeuwest.blob.core.windows.net/ecmwf"
 ECMWF_RESMI_KOK = "https://data.ecmwf.int/forecasts"
 ECMWF_KAYNAKLAR = [ECMWF_AWS_KOK, ECMWF_GCS_KOK, ECMWF_AZURE_KOK, ECMWF_RESMI_KOK]
 ECMWF_KOK = ECMWF_AWS_KOK  # en_son_ecmwf_calistirmasini_bul() gerçek değeri atar
-DPI_AYAR = 100
+DPI_AYAR = 180
 
 TUM_BOLGELER = ["turkiye", "avrupa_lcc", "avrupa"]
 BOLGELER = [b for b in os.environ.get("BOLGELER", ",".join(TUM_BOLGELER)).split(",") if b in TUM_BOLGELER] or TUM_BOLGELER
@@ -91,6 +92,8 @@ def grib_oku(ham_veri, hedef_param_no=None):
                             continue
                     ni = eccodes.codes_get(gid, "Ni")
                     nj = eccodes.codes_get(gid, "Nj")
+                    if nj != 721 or ni != 1440:
+                        continue
                     vals = eccodes.codes_get_values(gid).reshape(nj, ni).astype(np.float32)
                     if eccodes.codes_get(gid, "bitmapPresent") == 1:
                         mv = eccodes.codes_get(gid, "missingValue")
@@ -550,8 +553,8 @@ def sinirlari_ekle(ax, b):
         ax.add_geometries(b["lakes"], crs=proj, facecolor="none", edgecolor="#333333", linewidth=0.45, zorder=6)
     if b["iller"]:
         ax.add_geometries(b["iller"], crs=proj, facecolor="none", edgecolor="#333333", linewidth=0.38, zorder=6)
-    ax.add_geometries(b["coast"], crs=proj, facecolor="none", edgecolor="#111111", linewidth=0.75, zorder=6)
-    ax.add_geometries(b["borders"], crs=proj, facecolor="none", edgecolor="#111111", linewidth=0.85, zorder=7)
+    ax.add_geometries(b["coast"], crs=proj, facecolor="none", edgecolor="#111111", linewidth=0.80, zorder=6)
+    ax.add_geometries(b["borders"], crs=proj, facecolor="none", edgecolor="#111111", linewidth=0.90, zorder=7)
     for sp in ax.spines.values():
         sp.set_edgecolor("#222222")
         sp.set_linewidth(0.9)
@@ -567,20 +570,20 @@ def sehir_degeri_yaz(ax, b, veri, esik=None, tam_sayi=False):
         metin = f"{val:.0f}" if tam_sayi else f"{val:.1f}"
         ax.text(
             cx, cy, metin,
-            fontsize=7.2, fontweight="bold", color="#111111",
+            fontsize=7.3, fontweight="bold", color="#111111",
             ha="center", va="center",
-            bbox=dict(boxstyle="round,pad=0.12", facecolor="white", alpha=0.75, edgecolor="none"),
+            bbox=dict(boxstyle="round,pad=0.12", facecolor="white", alpha=0.80, edgecolor="none"),
             zorder=9
         )
 
 
-def baslik_ve_kaydet(fig, harita, ticks, birim_etiket, baslik_sol, baslik_sag, dosya_yolu, extend="neither"):
-    fig.text(0.015, 0.955, baslik_sol, fontsize=10.0, fontweight="bold", color="#111111", ha="left", va="bottom")
-    fig.text(0.985, 0.955, baslik_sag, fontsize=9.5, fontweight="bold", color="#1f2937", ha="right", va="bottom")
+def baslik_ve_kaydet(fig, harita, ticks, birim_etiket, baslik_sol, baslik_sag, dosya_yolu, extend="neither", tick_size=7.0):
+    fig.text(0.015, 0.955, baslik_sol, fontsize=10.2, fontweight="bold", color="#111111", ha="left", va="bottom")
+    fig.text(0.985, 0.955, baslik_sag, fontsize=9.6, fontweight="bold", color="#1f2937", ha="right", va="bottom")
 
     cax = fig.add_axes([0.04, 0.056, 0.92, 0.020])
     cbar = fig.colorbar(harita, cax=cax, orientation="horizontal", ticks=ticks, extend=extend)
-    cbar.ax.tick_params(labelsize=7.2, length=2, pad=2)
+    cbar.ax.tick_params(labelsize=tick_size, length=2, pad=2)
     cbar.set_ticklabels([f"{t:g}" for t in ticks])
     cbar.outline.set_linewidth(0.6)
     fig.text(0.5, 0.008, birim_etiket, fontsize=7.8, color="#4b5563", ha="center", va="bottom")
@@ -588,7 +591,7 @@ def baslik_ve_kaydet(fig, harita, ticks, birim_etiket, baslik_sol, baslik_sag, d
     os.makedirs(os.path.dirname(dosya_yolu), exist_ok=True)
     fig.canvas.draw()
     rgba = np.asarray(fig.canvas.buffer_rgba())
-    Image.fromarray(rgba, mode="RGBA").convert("RGB").save(dosya_yolu, format="WEBP", quality=78, method=0)
+    Image.fromarray(rgba, mode="RGBA").convert("RGB").save(dosya_yolu, format="WEBP", quality=88, method=2)
     plt.close(fig)
 
 
@@ -605,14 +608,34 @@ def adim_haritalarini_ciz(paket):
 
     wb_ticks, wb_levels, wb_cmap, wb_norm = weatherbell_kar_skalasi()
 
-    z_lvl = list(range(492, 605, 4))
+    # Meteociel 500 hPa Jeopotansiyel (492 - 612 dam, 4 dam adımlı)
+    z_lvl = list(range(492, 616, 4))
     z_cols = [
-        "#3b0047", "#5c006e", "#82008a", "#5e004f", "#331466", "#1a248f", "#0033cc",
-        "#0055ff", "#0088ff", "#00bfff", "#33e6ff", "#4dffcc", "#33e680", "#33cc33",
-        "#80e619", "#ccff00", "#ffff00", "#ffdd00", "#ffbb00", "#ff9900", "#ff7700",
-        "#ff4400", "#ee1100", "#cc0000", "#990000", "#660000", "#400000", "#260000",
+        "#450045", "#750075", "#a800a8", "#800080", "#540066",
+        "#2d2273", "#142e9c", "#001fd9", "#0033ff", "#0066ff",
+        "#009dff", "#29ccff", "#73f0ff", "#7af5c4", "#5ce87a",
+        "#4ce024", "#9be817", "#e8f519", "#fff54d", "#ffe02e",
+        "#ffc214", "#ff9c00", "#ff7300", "#ff4800", "#f01800",
+        "#cc0000", "#a30000", "#7a0000", "#4f0000", "#260000",
     ]
-    z_cmap, z_norm = skala_olustur(z_lvl, z_cols, under="#24002b", over="#140000")
+    z_cmap, z_norm = skala_olustur(z_lvl, z_cols, under="#290029", over="#120000")
+
+    # Meteociel 850 hPa Sıcaklık (-34°C .. +34°C, 0°C altı doğrudan mavi, üstü yeşil)
+    t8_lvl = list(range(-34, 36, 2))
+    t8_cols = [
+        "#cccccc", "#b0a0b0", "#8e6b8e", "#6b3b6b", "#4c004c",
+        "#730073", "#a300a3", "#7a008c", "#50007a", "#2b1e7a",
+        "#0d2b99", "#0018cc", "#0033ff", "#0066ff", "#0099ff", "#24c4ff", "#7ae6ff",
+        "#66f0a8", "#4be66e", "#5ce024", "#9ee619", "#e6f21a", "#fff24d", "#ffe033",
+        "#ffc41a", "#ffa000", "#ff7b00", "#ff5500", "#ff2a00",
+        "#e60000", "#bf0000", "#990000", "#6e0000", "#450000",
+    ]
+    t8_cmap, t8_norm = skala_olustur(t8_lvl, t8_cols, under="#e6e6e6", over="#1f0000")
+
+    # Meteociel 2m Sıcaklık (-24°C .. +42°C, 0°C hizası 850 hPa ile birebir aynı)
+    t2_lvl = list(range(-24, 44, 2))
+    t2_cols = t8_cols[5:] + ["#2e0014", "#5c003d", "#8f0066", "#cc3399"]
+    t2_cmap, t2_norm = skala_olustur(t2_lvl, t2_cols, under="#4c004c", over="#ff99cc")
 
     p6_lvl = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 20, 25, 30, 40, 55]
     p6_cols = ["#cceeff", "#80d4ff", "#33adff", "#0080ff", "#00cc88", "#00b359",
@@ -634,17 +657,9 @@ def adim_haritalarini_ciz(paket):
               "#e6e600", "#ff9900", "#ff3300", "#cc0066"]
     w_cmap, w_norm = skala_olustur(w_lvl, w_cols, over="#660099")
 
-    t8_lvl = list(range(-24, 30, 2))
-    t8_cmap = plt.get_cmap("turbo", len(t8_lvl) - 1)
-    t8_norm = mcolors.BoundaryNorm(t8_lvl, t8_cmap.N)
-
     t5_lvl = list(range(-46, -4, 2))
     t5_cmap = plt.get_cmap("nipy_spectral", len(t5_lvl) - 1)
     t5_norm = mcolors.BoundaryNorm(t5_lvl, t5_cmap.N)
-
-    t2_lvl = list(range(-20, 42, 2))
-    t2_cmap = plt.get_cmap("turbo", len(t2_lvl) - 1)
-    t2_norm = mcolors.BoundaryNorm(t2_lvl, t2_cmap.N)
 
     for bolge in bolge_listesi:
         b = BOLGE_CACHE[bolge]
@@ -657,50 +672,77 @@ def adim_haritalarini_ciz(paket):
 
         cikti = lambda p: os.path.join(CIKTI_KOK, "img", model, bolge, p, f"{step:03d}.webp")
 
-        # 1. 500 hPa & Basınç
+        # 1. 500 hPa & Basınç (Meteociel stili)
         fig, ax = bolge_ekseni(b)
         h = ax.contourf(X, Y, dilim("z500"), levels=z_lvl, cmap=z_cmap, norm=z_norm, extend="both", zorder=2)
-        pr_smooth = gaussian_filter(dilim("prmsl"), sigma=1.4)
-        cs = ax.contour(X, Y, pr_smooth, levels=range(940, 1065, 5), colors="white", linewidths=1.1, zorder=5)
+        pr_smooth = gaussian_filter(dilim("prmsl"), sigma=1.2)
+        cs = ax.contour(X, Y, pr_smooth, levels=range(940, 1065, 5), colors="white", linewidths=1.55, zorder=5)
         try:
-            ax.clabel(cs, inline=True, fontsize=7.2, fmt="%d", colors="white")
+            etiketler = ax.clabel(cs, inline=True, inline_spacing=2, fontsize=7.4, fmt="%d", colors="white")
+            for txt in etiketler:
+                txt.set_fontweight("bold")
+                txt.set_path_effects([pe.withStroke(linewidth=2.3, foreground="#000000")])
         except Exception:
             pass
         sinirlari_ekle(ax, b)
-        baslik_ve_kaydet(fig, h, list(range(492, 605, 8)), "500 hPa Jeopotansiyel (dam) & Yer Basıncı (hPa)",
-                         f"{run_str} — 500 hPa & Basınç", valid_str, cikti("z500"), extend="both")
+        baslik_ve_kaydet(fig, h, z_lvl, "500 hPa Jeopotansiyel (dam) & Yer Basıncı (hPa)",
+                         f"{run_str} — 500 hPa & Basınç", valid_str, cikti("z500"), extend="both", tick_size=6.3)
 
-        # 2. 850 hPa Sıcaklık
+        # 2. 850 hPa Sıcaklık (Meteociel stili — 0°C'de maviye geçiş + kalın siyah 0°C hattı)
         fig, ax = bolge_ekseni(b)
         t8 = dilim("t850")
         h = ax.contourf(X, Y, t8, levels=t8_lvl, cmap=t8_cmap, norm=t8_norm, extend="both", zorder=2)
-        ax.contour(X, Y, t8, levels=[0], colors="white", linewidths=1.7, zorder=5)
-        ax.contour(X, Y, t8, levels=[-12, -8, -4, 4, 8, 12, 16, 20], colors="#111111", linewidths=0.5, alpha=0.55, zorder=4)
+        cs_t8 = ax.contour(X, Y, t8, levels=list(range(-32, 36, 4)), colors="#111111", linewidths=0.65, alpha=0.85, zorder=4)
+        ax.contour(X, Y, t8, levels=[0], colors="#000000", linewidths=2.0, zorder=5)
         if bolge == "turkiye":
             sehir_degeri_yaz(ax, b, t8, tam_sayi=True)
+        else:
+            try:
+                etiketler = ax.clabel(cs_t8, inline=False, fontsize=7.2, fmt="%d", colors="#000000")
+                for txt in etiketler:
+                    txt.set_fontweight("bold")
+                    txt.set_path_effects([pe.withStroke(linewidth=2.2, foreground="#ffffff")])
+            except Exception:
+                pass
         sinirlari_ekle(ax, b)
-        baslik_ve_kaydet(fig, h, list(range(-24, 30, 4)), "850 hPa Sıcaklık (°C) — Beyaz çizgi: 0°C",
-                         f"{run_str} — 850 hPa Sıcaklık", valid_str, cikti("t850"), extend="both")
+        baslik_ve_kaydet(fig, h, t8_lvl, "850 hPa Sıcaklık (°C) — Kalın siyah çizgi: 0°C",
+                         f"{run_str} — 850 hPa Sıcaklık", valid_str, cikti("t850"), extend="both", tick_size=6.2)
 
         # 3. 500 hPa Sıcaklık
         fig, ax = bolge_ekseni(b)
         t5 = dilim("t500")
         h = ax.contourf(X, Y, t5, levels=t5_lvl, cmap=t5_cmap, norm=t5_norm, extend="both", zorder=2)
-        ax.contour(X, Y, t5, levels=[-40, -35, -30, -25, -20, -15], colors="white", linewidths=0.8, alpha=0.8, zorder=4)
+        cs_t5 = ax.contour(X, Y, t5, levels=[-40, -35, -30, -25, -20, -15], colors="white", linewidths=0.85, alpha=0.85, zorder=4)
+        try:
+            etiketler = ax.clabel(cs_t5, inline=True, fontsize=7.0, fmt="%d", colors="white")
+            for txt in etiketler:
+                txt.set_fontweight("bold")
+                txt.set_path_effects([pe.withStroke(linewidth=2.0, foreground="#000000")])
+        except Exception:
+            pass
         sinirlari_ekle(ax, b)
         baslik_ve_kaydet(fig, h, list(range(-46, -4, 4)), "500 hPa Sıcaklık (°C)",
                          f"{run_str} — 500 hPa Sıcaklık", valid_str, cikti("t500"), extend="both")
 
-        # 4. 2m Sıcaklık
+        # 4. 2m Sıcaklık (Meteociel stili — 0°C'de maviye geçiş + kalın siyah 0°C hattı)
         fig, ax = bolge_ekseni(b)
         t2 = dilim("t2m")
         h = ax.contourf(X, Y, t2, levels=t2_lvl, cmap=t2_cmap, norm=t2_norm, extend="both", zorder=2)
-        ax.contour(X, Y, t2, levels=[0], colors="white", linewidths=1.5, zorder=5)
+        cs_t2 = ax.contour(X, Y, t2, levels=list(range(-20, 44, 4)), colors="#111111", linewidths=0.55, alpha=0.65, zorder=4)
+        ax.contour(X, Y, t2, levels=[0], colors="#000000", linewidths=1.8, zorder=5)
         if bolge == "turkiye":
             sehir_degeri_yaz(ax, b, t2, tam_sayi=True)
+        else:
+            try:
+                etiketler = ax.clabel(cs_t2, inline=False, fontsize=7.0, fmt="%d", colors="#000000")
+                for txt in etiketler:
+                    txt.set_fontweight("bold")
+                    txt.set_path_effects([pe.withStroke(linewidth=2.0, foreground="#ffffff")])
+            except Exception:
+                pass
         sinirlari_ekle(ax, b)
-        baslik_ve_kaydet(fig, h, list(range(-20, 42, 4)), "2m Yer Sıcaklığı (°C) — Beyaz çizgi: 0°C",
-                         f"{run_str} — 2m Sıcaklık", valid_str, cikti("t2m"), extend="both")
+        baslik_ve_kaydet(fig, h, t2_lvl, "2m Yer Sıcaklığı (°C) — Kalın siyah çizgi: 0°C",
+                         f"{run_str} — 2m Sıcaklık", valid_str, cikti("t2m"), extend="both", tick_size=6.2)
 
         # 5. 6 Saatlik Yağış + Kar Riski
         fig, ax = bolge_ekseni(b)
@@ -896,7 +938,7 @@ def main():
     args = parser.parse_args()
 
     oturum = requests.Session()
-    oturum.headers.update({"User-Agent": "HavaTakipBot/2.2"})
+    oturum.headers.update({"User-Agent": "HavaTakipBot/2.3"})
 
     modeller = ["gfs", "ecmwf"] if args.model == "ikisi" else [args.model]
     hatali = False
