@@ -137,6 +137,14 @@ def _url_hazir_mi(oturum, url):
     return False
 
 
+def termal_kar_maskesi(t2m, t850):
+    """Yüksek rakımlı İç Anadolu dahil sıcaklık tabanlı kar olasılık maskesi."""
+    return (
+        ((t2m <= 0.5) & (t850 <= 1.5))
+        | ((t2m <= 1.8) & (t850 <= -1.0))
+    ).astype(np.float32)
+
+
 # --- GFS VERİ İNDİRME ---
 def en_son_gfs_calistirmasini_bul(oturum):
     simdi = datetime.now(timezone.utc)
@@ -253,9 +261,9 @@ def gfs_adim_indir(oturum, run_dt, step):
     veriler["apcp6"] = np.clip(np.nan_to_num(veriler.get("apcp6", np.zeros_like(veriler["t2m"])), nan=0.0), 0, 500)
 
     if "csnow" in veriler:
-        veriler["snow_mask"] = np.clip(np.nan_to_num(veriler["csnow"], nan=0.0), 0, 1)
+        veriler["snow_mask"] = np.clip(np.nan_to_num(veriler["csnow"], nan=0.0), 0, 1).astype(np.float32)
     else:
-        veriler["snow_mask"] = ((veriler["t850"] <= -2.0) & (veriler["t2m"] <= 1.5)).astype(np.float32)
+        veriler["snow_mask"] = termal_kar_maskesi(veriler["t2m"], veriler["t850"])
 
     if "u10" in veriler and "v10" in veriler:
         veriler["wspd10"] = np.hypot(veriler["u10"], veriler["v10"]) * 3.6
@@ -302,6 +310,7 @@ def ecmwf_adim_indir(oturum, run_dt, step):
         "u10":   lambda k: k.get("param") == "10u",
         "v10":   lambda k: k.get("param") == "10v",
         "tp":    lambda k: k.get("param") == "tp",
+        "ptype": lambda k: k.get("param") == "ptype",
         "snod":  lambda k: k.get("param") in ("sd", "sde"),
     }
 
@@ -364,7 +373,19 @@ def ecmwf_adim_indir(oturum, run_dt, step):
         veriler["t500"] = veriler["t500"] - 273.15
 
         veriler["tp_cum"] = np.clip(np.nan_to_num(veriler.get("tp", np.zeros_like(veriler["t2m"])), nan=0.0) * 1000.0, 0, 1500)
-        veriler["snow_mask"] = ((veriler["t850"] <= -2.0) & (veriler["t2m"] <= 1.5)).astype(np.float32)
+
+        termal_kar = termal_kar_maskesi(veriler["t2m"], veriler["t850"])
+        if "ptype" in veriler:
+            pt = np.round(np.nan_to_num(veriler["ptype"], nan=0.0))
+            # ECMWF GRIB2 ptype: 5=Kar, 6=Islak kar, 7=Karla karışık, 8=Buz paleti
+            ptype_kar = np.where(
+                np.isin(pt, [5, 6]), 1.0,
+                np.where(np.isin(pt, [7, 8]), 0.6, 0.0)
+            ).astype(np.float32)
+            # ptype == 0 ise (tam o dakikada yağış durmuşsa) termal kuralı kullan
+            veriler["snow_mask"] = np.where(pt > 0, ptype_kar, termal_kar).astype(np.float32)
+        else:
+            veriler["snow_mask"] = termal_kar
 
         if "snod" in veriler:
             veriler["snod"] = np.clip(np.nan_to_num(veriler["snod"], nan=0.0) * 1000.0, 0, 500)
@@ -749,10 +770,10 @@ def adim_haritalarini_ciz(paket):
         ap6 = dilim("apcp6")
         sm = dilim("snow_mask")
         h = ax.contourf(X, Y, ap6, levels=p6_lvl, cmap=p6_cmap, norm=p6_norm, extend="max", zorder=2)
-        kar_risk = ((ap6 >= 0.2) & (sm >= 0.5)).astype(np.float32)
+        kar_risk = ((ap6 >= 0.2) & (sm >= 0.4)).astype(np.float32)
         if np.any(kar_risk > 0.5):
             plt.rcParams["hatch.color"] = "white"
-            plt.rcParams["hatch.linewidth"] = 0.85
+            plt.rcParams["hatch.linewidth"] = 1.0
             ax.contourf(X, Y, kar_risk, levels=[0.5, 1.5], colors="none", hatches=["////"], zorder=4)
         sinirlari_ekle(ax, b)
         baslik_ve_kaydet(fig, h, p6_lvl, "6 Saatlik Yağış (mm) • Beyaz tarama: Kar riski",
@@ -820,6 +841,7 @@ def model_calistir(model, oturum):
     mevcut_adimlar = set()
     birikmis_yagis = None
     birikmis_kar = None
+    onceki_snow_mask = None
 
     eski_meta = None
     if os.path.exists(meta_yol) and not ZORLA:
@@ -834,11 +856,12 @@ def model_calistir(model, oturum):
             npz = np.load(durum_yol)
             birikmis_yagis = npz["yagis"]
             birikmis_kar = npz["kar"]
+            onceki_snow_mask = npz["snow_mask"] if "snow_mask" in npz.files else None
             mevcut_adimlar = set(eski_meta.get("adimlar", []))
             print(f"[{model.upper()}] Önceki dalgadan {len(mevcut_adimlar)} adım korunuyor.")
         except Exception:
             mevcut_adimlar = set()
-            birikmis_yagis = birikmis_kar = None
+            birikmis_yagis = birikmis_kar = onceki_snow_mask = None
 
     kalan_adimlar = [s for s in ADIMLAR if s not in mevcut_adimlar]
     if not kalan_adimlar:
@@ -875,6 +898,12 @@ def model_calistir(model, oturum):
                         os.remove(eski)
                 print(f"[{model.upper()}] Yeni çalıştırma doğrulandı, eski haritalar temizlendi.")
                 temizlenecek = False
+
+            # 6 saatlik aralık için başlangıç ve bitiş kar maskesini harmanla
+            anlik_snow_mask = v["snow_mask"].copy()
+            if onceki_snow_mask is not None:
+                v["snow_mask"] = (0.5 * (onceki_snow_mask + anlik_snow_mask)).astype(np.float32)
+            onceki_snow_mask = anlik_snow_mask
 
             if model == "gfs":
                 if birikmis_yagis is None:
@@ -923,7 +952,10 @@ def model_calistir(model, oturum):
     }
 
     os.makedirs(os.path.dirname(durum_yol), exist_ok=True)
-    np.savez_compressed(durum_yol, yagis=birikmis_yagis, kar=birikmis_kar)
+    kayit_verisi = {"yagis": birikmis_yagis, "kar": birikmis_kar}
+    if onceki_snow_mask is not None:
+        kayit_verisi["snow_mask"] = onceki_snow_mask
+    np.savez_compressed(durum_yol, **kayit_verisi)
     os.makedirs(os.path.dirname(meta_yol), exist_ok=True)
     with open(meta_yol, "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
@@ -938,7 +970,7 @@ def main():
     args = parser.parse_args()
 
     oturum = requests.Session()
-    oturum.headers.update({"User-Agent": "HavaTakipBot/2.3"})
+    oturum.headers.update({"User-Agent": "HavaTakipBot/2.4"})
 
     modeller = ["gfs", "ecmwf"] if args.model == "ikisi" else [args.model]
     hatali = False
