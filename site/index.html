@@ -366,6 +366,20 @@
       display: block;
     }
 
+    .viewer-panel:fullscreen {
+      border-radius: 0;
+      padding: 14px;
+    }
+
+    .viewer-panel:fullscreen .map-stage {
+      flex: 1;
+      min-height: 0;
+    }
+
+    .viewer-panel:fullscreen .map-stage img {
+      max-height: calc(100vh - 95px);
+    }
+
     .status-box {
       padding: 40px 24px;
       text-align: center;
@@ -692,14 +706,17 @@
     }
 
     async function modelYukle(sessiz = false) {
+      const istenenModel = state.model;
       try {
-        const res = await fetch(`./data/${state.model}_meta.json?t=${Date.now()}`, { cache: "no-store" });
+        const res = await fetch(`./data/${istenenModel}_meta.json?t=${Date.now()}`, { cache: "no-store" });
         if (!res.ok) throw new Error("Veri yok");
         const meta = await res.json();
+        if (istenenModel !== state.model) return;
 
         const degisti = !state.meta ||
           state.meta.model !== meta.model ||
           state.meta.run_iso !== meta.run_iso ||
+          state.meta.guncellenme_tsi !== meta.guncellenme_tsi ||
           (meta.adimlar || []).length !== state.adimlar.length;
 
         if (sessiz && !degisti) return;
@@ -707,7 +724,9 @@
         const oncekiStep = state.adimlar[state.seciliIndex];
         state.meta = meta;
         state.adimlar = meta.adimlar || [];
-        state.cacheKey = encodeURIComponent((meta.run_iso || "") + "_" + state.adimlar.length);
+        state.cacheKey = encodeURIComponent(
+          (meta.run_iso || "") + "_" + state.adimlar.length + "_" + (meta.guncellenme_tsi || "")
+        );
 
         const sonSaat = state.adimlar.length ? state.adimlar[state.adimlar.length - 1] : 0;
         const durumEk = sonSaat < 192 ? ` (+${sonSaat}s)` : "";
@@ -718,7 +737,8 @@
         const yeniIdx = oncekiStep ? state.adimlar.indexOf(oncekiStep) : 0;
         haritayiGoster(yeniIdx !== -1 ? yeniIdx : 0);
       } catch (err) {
-        if (sessiz && state.meta) return;   // veri varken geçici hatayı yut; hiç veri yokken ekranı güncel tut
+        if (istenenModel !== state.model) return;
+        if (sessiz && state.meta) return;
         state.meta = null;
         state.adimlar = [];
         el.hoursList.innerHTML = "";
@@ -824,7 +844,6 @@
 
     ustMenuyuGuncelle();
     modelYukle(false);
-        // Dalga dalga gelen yeni saatleri dakikada bir sessizce kontrol et (arka plandaki sekme boşuna istek atmaz)
     setInterval(() => { if (!document.hidden) modelYukle(true); }, 60000);
     document.addEventListener("visibilitychange", () => { if (!document.hidden) modelYukle(true); });
   </script>
